@@ -30,6 +30,13 @@ pub fn throttle_rule(key: &str) -> Rule {
         limit: 150,
         ttl: Duration::from_secs(60),
     };
+    const TEXT_SEARCH: Limit = Limit {
+        limit: 60,
+        ttl: Duration::from_secs(60),
+    };
+    if key.starts_with("POST ") && key.ends_with("/thread/searchPosts") {
+        return Rule::Custom(TEXT_SEARCH);
+    }
     match key.strip_prefix("GET ") {
         Some(p) if p.ends_with("/thread/{name}") || p.ends_with("/thread/recentOnLoadFull/{thread_name}") => {
             Rule::Custom(GENEROUS)

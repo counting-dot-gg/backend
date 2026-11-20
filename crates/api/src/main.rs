@@ -17,6 +17,7 @@ mod pool_guard;
 mod rank;
 mod redis_conn;
 mod routes;
+mod search;
 mod session;
 mod state;
 mod statsread;

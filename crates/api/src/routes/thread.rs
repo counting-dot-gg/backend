@@ -4,6 +4,7 @@ use crate::error::{ApiError, ApiResult};
 use crate::http::{JsonBody, Query, Reply, empty, js_number, js_string, js_to_number, reply};
 use crate::routes::counter::thread_visible_to;
 use crate::routes::user::truthy;
+use crate::search;
 use crate::session::{Authed, MaybeUser};
 use crate::state::AppState;
 use crate::statsread::coverage;
@@ -62,7 +63,7 @@ pub fn routes() -> Router<AppState> {
         .route("/thread/getCountByUuid", post(count_by_uuid))
         .route("/thread/findPostByThreadAndRawCount", post(by_raw_count))
         .route("/thread/findPostByThreadAndNumber", post(by_number))
-        .route("/thread/findPostByThreadAndComment", post(by_comment))
+        .route("/thread/searchPosts", post(search_posts))
         .route("/thread/modToggleThreadLock", post(toggle_lock))
         .route("/thread/modToggleSilentThreadLock", post(toggle_silent_lock))
 }
@@ -2055,6 +2056,10 @@ async fn count_by_uuid(State(state): State<AppState>, body: JsonBody) -> ApiResu
 }
 
 async fn search_result(state: &AppState, posts: Vec<Value>) -> ApiResult<Reply> {
+    Ok(reply(search_payload(state, posts).await?))
+}
+
+async fn search_payload(state: &AppState, posts: Vec<Value>) -> ApiResult<Value> {
     let counters = authors(state, &posts).await?;
     let mut tids: Vec<String> = Vec::new();
     for p in &posts {
@@ -2077,9 +2082,7 @@ async fn search_result(state: &AppState, posts: Vec<Value>) -> ApiResult<Reply> 
         .map(|r| entity::THREAD.json(r))
         .collect()
     };
-    Ok(reply(
-        json!({ "posts": posts, "counters": counters, "threads": threads }),
-    ))
+    Ok(json!({ "posts": posts, "counters": counters, "threads": threads }))
 }
 
 async fn by_raw_count(State(state): State<AppState>, body: JsonBody) -> ApiResult<Reply> {
@@ -2122,35 +2125,165 @@ async fn by_number(State(state): State<AppState>, body: JsonBody) -> ApiResult<R
     search_result(&state, posts).await
 }
 
-async fn by_comment(State(state): State<AppState>, Authed(user): Authed, body: JsonBody) -> ApiResult<Reply> {
-    match db::find_counter(&state, &user.uuid).await? {
-        Some(c) if has_role(&c, "admin") || has_role(&c, "mod") => {}
-        _ => return Err(bare(StatusCode::FORBIDDEN)),
+fn is_staff(viewer: Option<&Value>) -> bool {
+    viewer.is_some_and(|c| has_role(c, "admin") || has_role(c, "mod"))
+}
+
+struct VisibleThread {
+    id: i64,
+    uuid: String,
+}
+
+async fn visible_threads(state: &AppState, viewer: Option<&Value>) -> ApiResult<Vec<VisibleThread>> {
+    let rows = sqlx::query("SELECT * FROM thread").fetch_all(&state.pool).await?;
+    Ok(rows
+        .iter()
+        .map(|r| entity::THREAD.json(r))
+        .filter(|t| thread_visible_to(t, viewer))
+        .filter_map(|t| {
+            Some(VisibleThread {
+                id: t["id"].as_i64()?,
+                uuid: js_string(&t["uuid"]),
+            })
+        })
+        .collect())
+}
+
+fn searchable_thread_ids(visible: &[VisibleThread], wanted: &[String]) -> Vec<i64> {
+    visible
+        .iter()
+        .filter(|t| wanted.is_empty() || wanted.contains(&t.uuid))
+        .map(|t| t.id)
+        .collect()
+}
+
+async fn posts_by_ids(state: &AppState, ids: &[u64]) -> ApiResult<Vec<Value>> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
     }
-    let Some(comment) = body.get("comment").as_str() else {
-        return Err(ApiError::Internal(anyhow::anyhow!("comment missing")));
+    let a: Vec<Value> = ids.iter().map(|i| json!(i)).collect();
+    let sql = format!("SELECT * FROM post WHERE id IN ({})", db::placeholders(a.len()));
+    let mut posts = posts_of(&db::rows(state, &sql, &a).await?);
+    posts.sort_by_key(|p| ids.iter().position(|i| Some(*i) == p["id"].as_u64()));
+    Ok(posts)
+}
+
+fn shown(posts: Vec<Value>, staff: bool, visible: &[VisibleThread], comments: bool) -> Vec<Value> {
+    let deleted = |p: &Value| p["isDeleted"] == json!(true) || (comments && p["isCommentDeleted"] == json!(true));
+    let in_visible_thread = |p: &Value| {
+        let t = js_string(&p["thread"]);
+        visible.iter().any(|v| v.uuid == t)
     };
-    let comment = comment.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_");
-    let like = format!("%{comment}%");
-    let posts = match body.str("thread").filter(|t| !t.is_empty()) {
-        Some(t) => posts_of(
-            &db::rows(
-                &state,
-                "SELECT * FROM post WHERE comment LIKE ? AND thread = ? LIMIT 20000",
-                &[json!(like), json!(t)],
-            )
-            .await?,
-        ),
-        None => posts_of(
-            &db::rows(
-                &state,
-                "SELECT * FROM post WHERE comment LIKE ? LIMIT 20000",
-                &[json!(like)],
-            )
-            .await?,
-        ),
+    posts
+        .into_iter()
+        .filter(|p| in_visible_thread(p))
+        .filter(|p| staff || !deleted(p))
+        .collect()
+}
+
+fn search_unavailable(e: anyhow::Error) -> ApiError {
+    tracing::warn!("post search: {e:#}");
+    bare(StatusCode::SERVICE_UNAVAILABLE)
+}
+
+fn strings(v: &Value) -> Vec<String> {
+    v.as_array()
+        .map(|a| a.iter().filter_map(Value::as_str).map(str::to_owned).collect())
+        .unwrap_or_default()
+}
+
+fn ms_to_us(v: &Value) -> Option<u64> {
+    v.as_f64()
+        .filter(|ms| ms.is_finite() && *ms >= 0.0)
+        .map(|ms| (ms * 1000.0) as u64)
+}
+
+const MAX_SEARCH_PAGE: u64 = 100_000_000;
+
+fn search_page(body: &JsonBody) -> (u64, search::Page) {
+    let size = search::page_size(body.get("perPage").as_u64());
+    let number = body.get("page").as_u64().unwrap_or(1).clamp(1, MAX_SEARCH_PAGE);
+    let order = match body.str("sort") {
+        Some("oldest") => search::Order::Oldest,
+        _ => search::Order::Newest,
     };
-    search_result(&state, posts).await
+    let page = search::Page {
+        order,
+        size,
+        offset: (number - 1) * u64::from(size),
+    };
+    (number, page)
+}
+
+fn js_i64(v: &Value) -> Option<i64> {
+    match v {
+        Value::Number(n) => n.as_i64(),
+        Value::String(s) => s.trim().parse().ok(),
+        _ => None,
+    }
+}
+
+fn search_target(body: &JsonBody) -> Option<search::Target> {
+    match body.str("kind") {
+        Some("number") => Some(search::Target::Number {
+            min: js_i64(body.get("min")),
+            max: js_i64(body.get("max")),
+        }),
+        Some("rawCount") => {
+            let value = search::clamp_raw_count(body.str("raw").unwrap_or_default());
+            (!value.is_empty()).then(|| search::Target::RawCount {
+                value,
+                matching: search::RawMatch::parse(body.str("rawMatch")),
+                case_sensitive: body.get("rawCaseSensitive").as_bool().unwrap_or(false),
+            })
+        }
+        _ => Some(search::Target::Comment {
+            needle: search::clamp_needle(body.str("q").unwrap_or_default()),
+            matching: search::Match::parse(body.str("match")),
+            case_sensitive: body.get("caseSensitive").as_bool().unwrap_or(false),
+        }),
+    }
+}
+
+fn search_filters(body: &JsonBody, visible: &[VisibleThread], staff: bool) -> Option<search::Filters> {
+    let threads = searchable_thread_ids(visible, &strings(body.get("threads")));
+    let authors = search::valid_authors(strings(body.get("authors")))?;
+    let target = search_target(body)?;
+    (!threads.is_empty()).then(|| search::Filters {
+        target,
+        threads,
+        authors,
+        from_us: ms_to_us(body.get("from")),
+        to_us: ms_to_us(body.get("to")),
+        include_deleted: staff,
+    })
+}
+
+async fn search_posts(State(state): State<AppState>, MaybeUser(user): MaybeUser, body: JsonBody) -> ApiResult<Reply> {
+    let Some(ch) = state.cfg.post_search.clone() else {
+        return Err(bare(StatusCode::SERVICE_UNAVAILABLE));
+    };
+    let viewer = viewer(&state, user.as_ref()).await?;
+    let staff = is_staff(viewer.as_ref());
+    let visible = visible_threads(&state, viewer.as_ref()).await?;
+    let (number, page) = search_page(&body);
+    let with_total = body.get("withTotal").as_bool().unwrap_or(true);
+    let found = match search_filters(&body, &visible, staff) {
+        None => search::Found {
+            ids: Vec::new(),
+            total: Some(0),
+        },
+        Some(filters) => search::find(&state.http, &ch, &filters, page, with_total)
+            .await
+            .map_err(search_unavailable)?,
+    };
+    let comments = !matches!(body.str("kind"), Some("number" | "rawCount"));
+    let posts = shown(posts_by_ids(&state, &found.ids).await?, staff, &visible, comments);
+    let mut payload = search_payload(&state, posts).await?;
+    payload["total"] = json!(found.total);
+    payload["page"] = json!(number);
+    payload["perPage"] = json!(page.size);
+    Ok(reply(payload))
 }
 
 async fn lock(state: &AppState, user: &crate::session::SessionUser, uuid: &str, silent: bool) -> ApiResult<Reply> {
