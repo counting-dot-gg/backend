@@ -2,6 +2,7 @@ use crate::config::ClickhouseConfig;
 use crate::cursor::{Checkpoints, CursorFile, Position};
 use crate::metrics::Histogram;
 use crate::model::Post;
+use crate::stats_audit::{self, Tally};
 use crate::wal::{Committed, Reader, WalRecord};
 use anyhow::{Result, bail};
 use post_codec::{Context, Flag, Plain, derive, tsv};
@@ -51,6 +52,16 @@ const AUTHOR_TABLE: &str = "CREATE TABLE IF NOT EXISTS post_by_author (authorId 
     id UInt64 CODEC(Delta, ZSTD(3)), threadId UInt16 CODEC(ZSTD(3)), valid UInt8) ENGINE = MergeTree \
     ORDER BY (authorId, id) SETTINGS index_granularity = 1024, non_replicated_deduplication_window = 1000";
 
+const PARTNER_DAY_TABLE: &str = "CREATE TABLE IF NOT EXISTS partner_day (day Date, threadId UInt16,     authorId UInt32, partnerId UInt32, n UInt32, v UInt64) ENGINE = ReplacingMergeTree(v)     ORDER BY (authorId, partnerId, threadId, day)";
+
+const COUNT_HOUR_TABLE: &str = "CREATE TABLE IF NOT EXISTS count_hour (hour DateTime('America/New_York'),     threadId UInt16, authorId UInt32, authorUUID LowCardinality(String), posts UInt32, counts UInt32, mistakes UInt32,     comments UInt32, v UInt64) ENGINE = ReplacingMergeTree(v) ORDER BY (hour, threadId, authorId)";
+const COUNT_MINUTE_TABLE: &str = "CREATE TABLE IF NOT EXISTS count_minute (minute UInt32, threadId UInt16,      authorUUID LowCardinality(String), counts UInt32, v UInt64) ENGINE = ReplacingMergeTree(v)      ORDER BY (authorUUID, minute, threadId)";
+
+const SPLIT_AUTHOR_TABLE: &str = "CREATE TABLE IF NOT EXISTS split_author (threadId UInt16, size UInt32,     splitOffset Int64, split UInt32, authorUUID LowCardinality(String), counts UInt32,     lastUs UInt64 CODEC(Delta, ZSTD(3)), v UInt64) ENGINE = ReplacingMergeTree(v)     ORDER BY (threadId, size, splitOffset, split, authorUUID)";
+
+const PARTNER_REFRESH_EVERY: Duration = Duration::from_secs(300);
+const PARTNER_LEAD_US: u64 = 7 * 86_400 * 1_000_000;
+
 #[derive(Default)]
 pub struct Stats {
     pub state: AtomicU64,
@@ -71,6 +82,12 @@ pub struct Stats {
     pub server_bytes: AtomicU64,
     pub server_rows: AtomicU64,
     pub server_merges: AtomicU64,
+    pub audit_state: AtomicU64,
+    pub audit_runs: AtomicU64,
+    pub audit_threads_drifted: AtomicU64,
+    pub audit_missing: AtomicU64,
+    pub audit_extra: AtomicU64,
+    pub audit_last_unix_ms: AtomicU64,
 }
 
 #[derive(Clone, Copy)]
@@ -161,6 +178,20 @@ impl Stats {
         line("cgg_clickhouse_disk_bytes", "gauge", load(&self.server_bytes));
         line("cgg_clickhouse_rows", "gauge", load(&self.server_rows));
         line("cgg_clickhouse_merges", "gauge", load(&self.server_merges));
+        line("cgg_stats_audit_state", "gauge", load(&self.audit_state));
+        line("cgg_stats_audit_runs_total", "counter", load(&self.audit_runs));
+        line(
+            "cgg_stats_audit_threads_drifted",
+            "gauge",
+            load(&self.audit_threads_drifted),
+        );
+        line("cgg_stats_audit_missing_counts", "gauge", load(&self.audit_missing));
+        line("cgg_stats_audit_extra_counts", "gauge", load(&self.audit_extra));
+        line(
+            "cgg_stats_audit_last_run_timestamp_seconds",
+            "gauge",
+            load(&self.audit_last_unix_ms) / 1e3,
+        );
     }
 }
 
@@ -780,6 +811,7 @@ pub struct Sink {
     pub checkpoint: Arc<AtomicU64>,
     pub start: Position,
     pub stats: Arc<Stats>,
+    pub redis_url: String,
 }
 
 impl Sink {
@@ -956,6 +988,13 @@ impl Sink {
         };
         self.stats.set(State::Starting);
         tokio::spawn(poll_server(client.clone(), self.stats.clone()));
+        tokio::spawn(audit_loop(
+            client.clone(),
+            self.redis_url.clone(),
+            self.mysql.clone(),
+            self.stats.clone(),
+        ));
+        tokio::spawn(rollups_loop(client.clone(), self.mysql.clone()));
         let pool = self.connect().await;
         let mut start = self.start;
         let mut checkpoint = self.checkpoint.clone();
@@ -978,6 +1017,351 @@ impl Sink {
             }
         }
     }
+}
+
+fn partner_condition() -> String {
+    let valid = Flag::IsCount.bit() | Flag::Valid.bit();
+    format!(
+        "bitAnd(flags, {valid}) = {valid} AND bitAnd(flags, {}) = 0",
+        Flag::Deleted.bit()
+    )
+}
+
+pub fn partner_refresh_sql(whole_thread: bool) -> String {
+    let only = if whole_thread { " AND threadId = {t:UInt16}" } else { "" };
+    format!(
+        "INSERT INTO partner_day (day, threadId, authorId, partnerId, n, v)          SELECT toDate(toDateTime(intDiv(tsUs, 1000000), 'America/New_York')) AS d, threadId, authorId, pa, count(),            toUnixTimestamp64Milli(now64()) FROM (            SELECT threadId, tsUs, authorId,              lagInFrame(authorId) OVER (PARTITION BY threadId ORDER BY id ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS pa,              row_number() OVER (PARTITION BY threadId ORDER BY id) AS rn            FROM post WHERE {} AND tsUs >= {{lead:UInt64}}{only})          WHERE rn > 1 AND tsUs >= {{from:UInt64}} GROUP BY d, threadId, authorId, pa",
+        partner_condition()
+    )
+}
+
+async fn refresh_partners(c: &Client, from_us: u64, thread: Option<u16>) -> Result<()> {
+    let lead = from_us.saturating_sub(PARTNER_LEAD_US).to_string();
+    let from = from_us.to_string();
+    let t = thread.unwrap_or_default().to_string();
+    c.exec(
+        &partner_refresh_sql(thread.is_some()),
+        &[("param_lead", &lead), ("param_from", &from), ("param_t", &t)],
+    )
+    .await
+    .map(|_| ())
+}
+
+pub fn count_refresh_sql(whole_thread: bool) -> String {
+    let only = if whole_thread { " AND threadId = {t:UInt16}" } else { "" };
+    let valid = Flag::IsCount.bit() | Flag::Valid.bit();
+    format!(
+        "INSERT INTO count_hour (hour, threadId, authorId, authorUUID, posts, counts, mistakes, comments, v)          SELECT toStartOfHour(toDateTime(intDiv(tsUs, 1000000), 'America/New_York')) AS h, threadId, authorId, any(authorUUID),            count(), countIf(bitAnd(flags, {valid}) = {valid}), countIf(bitAnd(flags, {valid}) = {is_count}),            countIf(bitAnd(flags, {comment}) != 0), toUnixTimestamp64Milli(now64())          FROM post WHERE bitAnd(flags, {deleted}) = 0 AND tsUs >= {{from:UInt64}}{only} GROUP BY h, threadId, authorId",
+        is_count = Flag::IsCount.bit(),
+        comment = Flag::HasComment.bit(),
+        deleted = Flag::Deleted.bit(),
+    )
+}
+
+pub fn minute_refresh_sql(whole_thread: bool) -> String {
+    let only = if whole_thread { " AND threadId = {t:UInt16}" } else { "" };
+    let valid = Flag::IsCount.bit() | Flag::Valid.bit();
+    format!(
+        "INSERT INTO count_minute (minute, threadId, authorUUID, counts, v)          SELECT toUInt32(intDiv(tsUs, 60000000)) AS m, threadId, authorUUID, countIf(bitAnd(flags, {valid}) = {valid}),          toUnixTimestamp64Milli(now64()) FROM post WHERE bitAnd(flags, {deleted}) = 0 AND tsUs >= {{from:UInt64}}{only}          GROUP BY m, threadId, authorUUID",
+        deleted = Flag::Deleted.bit(),
+    )
+}
+
+async fn refresh_counts(c: &Client, from_us: u64, thread: Option<u16>) -> Result<()> {
+    let from = from_us.to_string();
+    let t = thread.unwrap_or_default().to_string();
+    let params = [("param_from", from.as_str()), ("param_t", t.as_str())];
+    c.exec(&count_refresh_sql(thread.is_some()), &params).await?;
+    c.exec(&minute_refresh_sql(thread.is_some()), &params).await.map(|_| ())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SplitShape {
+    pub thread: u16,
+    pub size: u32,
+    pub offset: i64,
+}
+
+pub fn split_shapes(threads: &[stats::models::Thread]) -> Vec<SplitShape> {
+    threads
+        .iter()
+        .filter(|t| !t.reset_on_mistakes && t.counts_per_split > 0)
+        .filter_map(|t| {
+            Some(SplitShape {
+                thread: u16::try_from(t.id).ok()?,
+                size: u32::try_from(t.counts_per_split).ok()?,
+                offset: i64::from(t.split_offset),
+            })
+        })
+        .collect()
+}
+
+pub fn split_refresh_sql() -> String {
+    format!(
+        "INSERT INTO split_author (threadId, size, splitOffset, split, authorUUID, counts, lastUs, v)          SELECT {{t:UInt16}}, {{size:UInt32}}, {{off:Int64}}, s, a, c, last, toUnixTimestamp64Milli(now64()) FROM (            SELECT s, a, c, last, sum(c) OVER (PARTITION BY s) AS total, max(last) OVER (PARTITION BY s) AS ended FROM (              SELECT toUInt32(intDiv(validCountNumber - {{off:Int64}} - 1, {{size:UInt32}})) AS s, authorUUID AS a,                count() AS c, max(tsUs) AS last              FROM post WHERE threadId = {{t:UInt16}} AND {} AND validCountNumber > {{off:Int64}} AND tsUs >= {{lead:UInt64}}              GROUP BY s, a))          WHERE total = {{size:UInt32}} AND ended >= {{from:UInt64}}",
+        partner_condition()
+    )
+}
+
+async fn refresh_splits(c: &Client, shapes: &[SplitShape], from_us: u64) -> Result<()> {
+    let lead = from_us.saturating_sub(PARTNER_LEAD_US).to_string();
+    let from = from_us.to_string();
+    for shape in shapes {
+        let (t, size, off) = (
+            shape.thread.to_string(),
+            shape.size.to_string(),
+            shape.offset.to_string(),
+        );
+        c.exec(
+            &split_refresh_sql(),
+            &[
+                ("param_t", &t),
+                ("param_size", &size),
+                ("param_off", &off),
+                ("param_lead", &lead),
+                ("param_from", &from),
+            ],
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+async fn refresh_rollups(c: &Client, from_us: u64, thread: Option<u16>) -> Result<()> {
+    refresh_partners(c, from_us, thread).await?;
+    refresh_counts(c, from_us, thread).await
+}
+
+async fn create_rollups(c: &Client) -> Result<()> {
+    c.exec(PARTNER_DAY_TABLE, &[]).await?;
+    c.exec(COUNT_HOUR_TABLE, &[]).await?;
+    c.exec(COUNT_MINUTE_TABLE, &[]).await?;
+    c.exec(SPLIT_AUTHOR_TABLE, &[]).await.map(|_| ())
+}
+
+async fn current_split_shapes(pool: &mut Option<MySqlPool>, mysql: &cgg_core::MysqlConfig) -> Result<Vec<SplitShape>> {
+    if pool.is_none() {
+        *pool = Some(mysql.pool(1).await?);
+    }
+    let Some(p) = pool.as_ref() else {
+        return Ok(Vec::new());
+    };
+    Ok(split_shapes(&stats::db::load_all_threads(p).await?))
+}
+
+fn yesterday_start_us() -> u64 {
+    let zone = chrono_tz::America::New_York;
+    let today = chrono::Utc::now().with_timezone(&zone).date_naive();
+    let yesterday = today.pred_opt().unwrap_or(today);
+    chrono::TimeZone::from_local_datetime(&zone, &yesterday.and_hms_opt(0, 0, 0).unwrap_or_default())
+        .earliest()
+        .map_or(0, |t| t.timestamp_micros().max(0) as u64)
+}
+
+async fn rollups_loop(c: Client, mysql: cgg_core::MysqlConfig) {
+    if let Err(e) = create_rollups(&c).await {
+        tracing::warn!("clickhouse: rollup tables: {e:#}");
+        return;
+    }
+    let mut tick = tokio::time::interval(PARTNER_REFRESH_EVERY);
+    let mut pool: Option<MySqlPool> = None;
+    loop {
+        tick.tick().await;
+        let from = yesterday_start_us();
+        if let Err(e) = refresh_rollups(&c, from, None).await {
+            tracing::warn!("clickhouse: rollup refresh: {e:#}");
+        }
+        let shapes = current_split_shapes(&mut pool, &mysql).await;
+        if let Err(e) = async { refresh_splits(&c, &shapes?, from).await }.await {
+            tracing::warn!("clickhouse: split refresh: {e:#}");
+        }
+    }
+}
+
+pub async fn rollup_backfill_command(cfg: ClickhouseConfig, pool: MySqlPool) -> Result<()> {
+    let c = Client {
+        http: reqwest::Client::new(),
+        cfg,
+    };
+    create_rollups(&c).await?;
+    let threads = c
+        .exec("SELECT DISTINCT threadId FROM post ORDER BY threadId FORMAT TSV", &[])
+        .await?;
+    for cols in tsv_rows(&threads).collect::<Vec<_>>() {
+        let thread: u16 = num(&cols, 0);
+        refresh_rollups(&c, 0, Some(thread)).await?;
+        println!("thread {thread}: rollups rebuilt");
+    }
+    for shape in split_shapes(&stats::db::load_all_threads(&pool).await?) {
+        refresh_splits(&c, &[shape], 0).await?;
+        println!("thread {}: splits of {} rebuilt", shape.thread, shape.size);
+    }
+    println!("rollup backfill done");
+    Ok(())
+}
+
+const AUDIT_EVERY: Duration = Duration::from_secs(600);
+const AUDIT_FIRST_AFTER: Duration = Duration::from_secs(120);
+const AUDIT_LOG_ROWS: usize = 10;
+
+#[derive(Clone, Copy)]
+enum AuditState {
+    Clean = 1,
+    Drift = 2,
+    MirrorBehind = 3,
+    Failed = 4,
+}
+
+async fn stats_tally(
+    redis: &mut redis::aio::ConnectionManager,
+    threads: &[(u16, String)],
+) -> Result<(Tally, Vec<(u16, u64)>)> {
+    let mut tally = Tally::new();
+    let mut bounds = Vec::new();
+    for (id, name) in threads {
+        if let Some(ts) = stats::redis_client::get_thread_stats(redis, name, None).await? {
+            bounds.push((*id, ts.last_updated));
+            tally.insert(name.clone(), ts.leaderboard.into_iter().collect());
+        }
+    }
+    Ok((tally, bounds))
+}
+
+async fn mirror_tally(c: &Client, bounds: &[(u16, u64)], names: &HashMap<u16, String>) -> Result<Option<Tally>> {
+    let newest: u64 = tsv_rows(&c.exec("SELECT max(id) FROM post FORMAT TSV", &[]).await?)
+        .next()
+        .map_or(0, |cols| num(&cols, 0));
+    if bounds.iter().any(|(_, upto)| *upto > newest) {
+        return Ok(None);
+    }
+    let sql = format!(
+        "SELECT threadId, any(authorUUID), countIf(bitAnd(flags, {}) != 0) AS c FROM post \
+         WHERE id <= {{b:Map(UInt16, UInt64)}}[threadId] GROUP BY threadId, authorId HAVING c > 0 FORMAT TSV",
+        Flag::Valid.bit()
+    );
+    let body = c.exec(&sql, &[("param_b", &stats_audit::bounds_param(bounds))]).await?;
+    let mut tally = Tally::new();
+    for cols in tsv_rows(&body) {
+        let Some(name) = names.get(&num::<u16>(&cols, 0)) else {
+            continue;
+        };
+        *tally
+            .entry(name.clone())
+            .or_default()
+            .entry(text(&cols, 1).unwrap_or_default())
+            .or_insert(0) += num::<i64>(&cols, 2);
+    }
+    Ok(Some(tally))
+}
+
+async fn audit_once(
+    c: &Client,
+    redis: &mut redis::aio::ConnectionManager,
+    pool: &MySqlPool,
+) -> Result<Option<stats_audit::Report>> {
+    let rows: Vec<(i32, String)> = sqlx::query_as("SELECT id, name FROM thread").fetch_all(pool).await?;
+    let threads: Vec<(u16, String)> = rows
+        .into_iter()
+        .filter_map(|(id, name)| Some((u16::try_from(id).ok()?, name)))
+        .collect();
+    let names: HashMap<u16, String> = threads.iter().cloned().collect();
+    let (stats_side, bounds) = stats_tally(redis, &threads).await?;
+    let Some(mirror_side) = mirror_tally(c, &bounds, &names).await? else {
+        return Ok(None);
+    };
+    Ok(Some(stats_audit::compare(&mirror_side, &stats_side)))
+}
+
+fn record_audit(stats: &Stats, state: AuditState, report: Option<&stats_audit::Report>) {
+    stats.audit_state.store(state as u64, Ordering::Relaxed);
+    stats.audit_runs.fetch_add(1, Ordering::Relaxed);
+    stats.audit_last_unix_ms.store(unix_ms(), Ordering::Relaxed);
+    if let Some(r) = report {
+        stats
+            .audit_threads_drifted
+            .store(r.threads_drifted as u64, Ordering::Relaxed);
+        stats.audit_missing.store(r.missing.max(0) as u64, Ordering::Relaxed);
+        stats.audit_extra.store(r.extra.max(0) as u64, Ordering::Relaxed);
+    }
+}
+
+fn log_drift(r: &stats_audit::Report) {
+    tracing::warn!(
+        threads = r.threads_drifted,
+        missing = r.missing,
+        extra = r.extra,
+        "stats audit: stats disagree with the post mirror"
+    );
+    for d in r.drifts.iter().take(AUDIT_LOG_ROWS) {
+        tracing::warn!(
+            thread = %d.thread,
+            counter = %d.counter,
+            mirror = d.mirror,
+            stats = d.stats,
+            repair = %format!("stats --init --thread {}", d.thread),
+            "stats audit drift"
+        );
+    }
+}
+
+async fn audit_loop(c: Client, redis_url: String, mysql: cgg_core::MysqlConfig, stats: Arc<Stats>) {
+    tokio::time::sleep(AUDIT_FIRST_AFTER).await;
+    let mut tick = tokio::time::interval(AUDIT_EVERY);
+    let mut redis: Option<redis::aio::ConnectionManager> = None;
+    let mut pool: Option<MySqlPool> = None;
+    loop {
+        tick.tick().await;
+        if redis.is_none() {
+            redis = match redis::Client::open(redis_url.as_str()) {
+                Ok(client) => redis::aio::ConnectionManager::new(client).await.ok(),
+                Err(_) => None,
+            };
+        }
+        if pool.is_none() {
+            pool = mysql.pool(2).await.ok();
+        }
+        let (Some(r), Some(p)) = (redis.as_mut(), pool.as_ref()) else {
+            record_audit(&stats, AuditState::Failed, None);
+            continue;
+        };
+        match audit_once(&c, r, p).await {
+            Ok(None) => record_audit(&stats, AuditState::MirrorBehind, None),
+            Ok(Some(report)) if report.drifts.is_empty() => record_audit(&stats, AuditState::Clean, Some(&report)),
+            Ok(Some(report)) => {
+                log_drift(&report);
+                record_audit(&stats, AuditState::Drift, Some(&report));
+            }
+            Err(e) => {
+                tracing::warn!("stats audit failed: {e:#}");
+                record_audit(&stats, AuditState::Failed, None);
+            }
+        }
+    }
+}
+
+pub async fn audit_command(cfg: ClickhouseConfig, redis_url: &str, pool: MySqlPool) -> Result<()> {
+    let c = Client {
+        http: reqwest::Client::new(),
+        cfg,
+    };
+    let mut redis = redis::aio::ConnectionManager::new(redis::Client::open(redis_url)?).await?;
+    let Some(report) = audit_once(&c, &mut redis, &pool).await? else {
+        bail!("the post mirror is behind the stats checkpoint; try again shortly");
+    };
+    println!(
+        "{} threads checked, {} drifted, {} counts missing from stats, {} extra",
+        report.threads_checked, report.threads_drifted, report.missing, report.extra
+    );
+    for d in &report.drifts {
+        println!("{}	{}	mirror {}	stats {}", d.thread, d.counter, d.mirror, d.stats);
+    }
+    let mut threads: Vec<&str> = report.drifts.iter().map(|d| d.thread.as_str()).collect();
+    threads.sort_unstable();
+    threads.dedup();
+    for t in threads {
+        println!("repair: stats --init --thread {t}");
+    }
+    Ok(())
 }
 
 pub async fn backfill_command(cfg: ClickhouseConfig, pool: MySqlPool) -> Result<()> {

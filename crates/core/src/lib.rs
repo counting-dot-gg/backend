@@ -1,3 +1,5 @@
+pub mod query_preset;
+
 use anyhow::{Context, Result};
 use sqlx::MySqlPool;
 use sqlx::mysql::{MySqlConnectOptions, MySqlPoolOptions};

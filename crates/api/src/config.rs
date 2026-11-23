@@ -24,6 +24,7 @@ pub struct Config {
     pub stats_api_key: Option<String>,
     pub do_token_secret: Option<String>,
     pub post_search: Option<PostSearch>,
+    pub stats_query: Option<PostSearch>,
     pub discord: DiscordOauth,
     pub reddit: RedditOauth,
 }
@@ -36,12 +37,12 @@ pub struct PostSearch {
     pub password: String,
 }
 
-fn post_search() -> Option<PostSearch> {
+fn clickhouse_login(user: &str, password: &str) -> Option<PostSearch> {
     Some(PostSearch {
         url: var("CLICKHOUSE_URL")?,
         database: var("CLICKHOUSE_DATABASE").unwrap_or("cgg".into()),
-        user: var("CLICKHOUSE_API_USER")?,
-        password: var("CLICKHOUSE_API_PASSWORD")?,
+        user: var(user)?,
+        password: var(password)?,
     })
 }
 
@@ -98,7 +99,8 @@ impl Config {
             stats_http_url: var("STATS_HTTP_URL"),
             stats_api_key: var("STATS_API_KEY"),
             do_token_secret: var("DO_TOKEN_SECRET"),
-            post_search: post_search(),
+            post_search: clickhouse_login("CLICKHOUSE_API_USER", "CLICKHOUSE_API_PASSWORD"),
+            stats_query: clickhouse_login("CLICKHOUSE_QUERY_USER", "CLICKHOUSE_QUERY_PASSWORD"),
             discord: DiscordOauth {
                 client_id: or_empty("DISCORD_CLIENT_ID"),
                 client_secret: or_empty("DISCORD_CLIENT_SECRET"),

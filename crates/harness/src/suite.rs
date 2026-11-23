@@ -52,7 +52,7 @@ impl Ctx {
 
 type Case = for<'a> fn(&'a mut Ctx) -> Pin<Box<dyn Future<Output = Result<()>> + 'a>>;
 
-const THREADS: [ThreadSpec; 14] = [
+const THREADS: [ThreadSpec; 16] = [
     ThreadSpec {
         name: "h_order",
         allow_double_posts: false,
@@ -94,6 +94,14 @@ const THREADS: [ThreadSpec; 14] = [
         allow_double_posts: true,
     },
     ThreadSpec {
+        name: "h_ggbot_q",
+        allow_double_posts: true,
+    },
+    ThreadSpec {
+        name: "h_ggbot_hidden",
+        allow_double_posts: true,
+    },
+    ThreadSpec {
         name: "h_moddel",
         allow_double_posts: true,
     },
@@ -111,7 +119,7 @@ const THREADS: [ThreadSpec; 14] = [
     },
 ];
 
-const CASES: [(&str, Case); 19] = [
+const CASES: [(&str, Case); 21] = [
     ("counts_alternate_in_order", |c| Box::pin(counts_alternate_in_order(c))),
     ("wrong_count_is_rejected", |c| Box::pin(wrong_count_is_rejected(c))),
     ("double_post_is_rejected", |c| Box::pin(double_post_is_rejected(c))),
@@ -143,6 +151,10 @@ const CASES: [(&str, Case); 19] = [
     }),
     ("ggbot_answers_in_the_thread", |c| {
         Box::pin(ggbot_answers_in_the_thread(c))
+    }),
+    ("ggbot_links_a_saved_query", |c| Box::pin(ggbot_links_a_saved_query(c))),
+    ("ggbot_ignores_a_hidden_query", |c| {
+        Box::pin(ggbot_ignores_a_hidden_query(c))
     }),
     ("moderator_deletes_a_comment", |c| {
         Box::pin(moderator_deletes_a_comment(c))
@@ -524,6 +536,58 @@ async fn ggbot_answers_in_the_thread(ctx: &mut Ctx) -> Result<()> {
         .await?;
     let text = reply.data["post"]["rawText"].as_str().unwrap_or_default();
     ensure!(text.starts_with("Here are my commands"), "bot said {text}");
+    Ok(())
+}
+
+async fn ggbot_links_a_saved_query(ctx: &mut Ctx) -> Result<()> {
+    sqlx::query(cgg_core::query_preset::TABLE_SQL)
+        .execute(&ctx.pool)
+        .await?;
+    let owner = ctx.account(0).uuid.clone();
+    let saved = sqlx::query(
+        "INSERT INTO query_preset (ownerUuid, title, slug, search, bot, createdAt, updatedAt)          VALUES (?, 'Harness board', 'harness-board', 'by=counter', '{}', 0, 0)",
+    )
+    .bind(&owner)
+    .execute(&ctx.pool)
+    .await?;
+    let id = saved.last_insert_id();
+    let mut a = ctx.watching(0, "h_ggbot_q").await?;
+    a.post("h_ggbot_q", &format!("1 ggbot q harness-board-{id}"))?;
+    let reply = a
+        .wait_for(WAIT, |e| e.name == "post" && e.data["post"]["authorUUID"] == "[SYSTEM]")
+        .await?;
+    let text = reply.data["post"]["rawText"].as_str().unwrap_or_default();
+    ensure!(
+        text.ends_with(&format!("/q/harness-board-{id}?for={owner})")),
+        "bot said {text}"
+    );
+    let (uses,): (i32,) = sqlx::query_as("SELECT uses FROM query_preset WHERE id = ?")
+        .bind(id)
+        .fetch_one(&ctx.pool)
+        .await?;
+    ensure!(uses == 1, "uses {uses}");
+    Ok(())
+}
+
+async fn ggbot_ignores_a_hidden_query(ctx: &mut Ctx) -> Result<()> {
+    sqlx::query(cgg_core::query_preset::TABLE_SQL)
+        .execute(&ctx.pool)
+        .await?;
+    let owner = ctx.account(0).uuid.clone();
+    let saved = sqlx::query(
+        "INSERT INTO query_preset (ownerUuid, title, slug, search, bot, hidden, createdAt, updatedAt)          VALUES (?, 'Hidden board', 'hidden-board', 'by=counter', '{}', 1, 0, 0)",
+    )
+    .bind(&owner)
+    .execute(&ctx.pool)
+    .await?;
+    let id = saved.last_insert_id();
+    let mut a = ctx.watching(0, "h_ggbot_hidden").await?;
+    a.post("h_ggbot_hidden", &format!("1 ggbot q hidden-board-{id}"))?;
+    let reply = a
+        .wait_for(WAIT, |e| e.name == "post" && e.data["post"]["authorUUID"] == "[SYSTEM]")
+        .await?;
+    let text = reply.data["post"]["rawText"].as_str().unwrap_or_default();
+    ensure!(text.starts_with("I don't know a saved query"), "bot said {text}");
     Ok(())
 }
 

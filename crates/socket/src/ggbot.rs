@@ -1,16 +1,22 @@
 use crate::app::App;
 use crate::model::{Counter, ThreadMeta};
 use crate::thread::{Msg, PostJob};
+use cgg_core::query_preset::{self, Alias, PUBLIC_FROM, PUBLIC_WHERE};
 use chrono::{Duration, TimeZone};
 use chrono_tz::America::New_York;
 use regex::Regex;
 use sqlx::Row;
 use stats::achievements::LiveEvent;
-use std::sync::{Arc, LazyLock};
+use std::collections::HashMap;
+use std::sync::{Arc, LazyLock, Mutex};
+use std::time::Instant;
 
 static FIRST_COUNT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"ggbot first_count(\s+([A-Za-z0-9_]+))?").unwrap());
 static LAST_COUNT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"ggbot last_count(\s+([A-Za-z0-9_]+))?").unwrap());
 static ASK: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"ggbot ask (.+)").unwrap());
+static QUERY: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^ggbot (?:q|query)(?:\s+(.{1,120}))?$").unwrap());
+static QUERY_COOLDOWN: LazyLock<Mutex<HashMap<u32, Instant>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+const QUERY_COOLDOWN_FOR: std::time::Duration = std::time::Duration::from_secs(10);
 
 const HELP: &str = "Here are my commands:
 
@@ -20,6 +26,7 @@ const HELP: &str = "Here are my commands:
 * first_count (username?) -- displays the user's first count in this thread and overall.
 * last_count (username?) -- displays the user's last count in this thread and overall.
 * random minute -- shows random minute's minute.
+* q (saved query) -- shows a live board for a saved query, e.g. ggbot q top-counters-12.
 ";
 
 pub fn spawn(app: &Arc<App>, comment: &str, counter: &Arc<Counter>, thread: &ThreadMeta) {
@@ -53,6 +60,12 @@ async fn on_comment(app: &App, comment: &str, counter: &Arc<Counter>, thread: &T
     if trimmed == "ggbot random minute" || trimmed == "ggbot random_minute" {
         let when = random_minute(chrono::Utc::now(), Some(&app.cfg.game_secret));
         say(app, thread, format!("Today's random minute: {when} (Eastern)")).await;
+        return Ok(());
+    }
+    if let Some(m) = QUERY.captures(trimmed) {
+        if let Some(text) = query_post(app, thread, counter, m.get(1).map(|g| g.as_str())).await? {
+            say(app, thread, text).await;
+        }
         return Ok(());
     }
     if let Some(m) = FIRST_COUNT.captures(comment) {
@@ -220,6 +233,119 @@ pub fn thread_title(t: &ThreadMeta) -> String {
         .to_owned()
 }
 
+struct SavedQuery {
+    id: i64,
+    slug: String,
+    title: String,
+}
+
+async fn saved_query_by_id(app: &App, id: i64) -> Option<SavedQuery> {
+    sqlx::query(&format!(
+        "SELECT p.id, p.slug, p.title FROM {PUBLIC_FROM} WHERE {PUBLIC_WHERE} AND p.id = ?"
+    ))
+    .bind(id)
+    .fetch_optional(&app.pool)
+    .await
+    .ok()
+    .flatten()
+    .map(saved_query)
+}
+
+async fn saved_query_by_slug(app: &App, slug: &str) -> Option<SavedQuery> {
+    sqlx::query(&format!(
+        "SELECT p.id, p.slug, p.title FROM {PUBLIC_FROM} WHERE {PUBLIC_WHERE} AND p.slug = ? ORDER BY p.uses DESC, p.id ASC LIMIT 1"
+    ))
+    .bind(slug)
+    .fetch_optional(&app.pool)
+    .await
+    .ok()
+    .flatten()
+    .map(saved_query)
+}
+
+fn saved_query(r: sqlx::mysql::MySqlRow) -> SavedQuery {
+    SavedQuery {
+        id: i64::from(r.try_get::<i32, _>("id").unwrap_or_default()),
+        slug: r.try_get("slug").unwrap_or_default(),
+        title: r.try_get("title").unwrap_or_default(),
+    }
+}
+
+async fn find_saved_query(app: &App, raw: &str) -> Option<SavedQuery> {
+    match query_preset::parse_alias(raw)? {
+        Alias::Id(id) => match saved_query_by_id(app, id).await {
+            Some(found) => Some(found),
+            None => saved_query_by_slug(app, &query_preset::slugify(raw)).await,
+        },
+        Alias::Slug(slug) => saved_query_by_slug(app, &slug).await,
+    }
+}
+
+fn cooling_down(thread_id: u32) -> bool {
+    let mut seen = QUERY_COOLDOWN.lock().unwrap();
+    let now = Instant::now();
+    if seen
+        .get(&thread_id)
+        .is_some_and(|at| now.duration_since(*at) < QUERY_COOLDOWN_FOR)
+    {
+        return true;
+    }
+    seen.retain(|_, at| now.duration_since(*at) < QUERY_COOLDOWN_FOR);
+    seen.insert(thread_id, now);
+    false
+}
+
+pub fn markdown_text(s: &str) -> String {
+    s.chars()
+        .flat_map(|c| {
+            let escaped = matches!(
+                c,
+                '[' | ']' | '(' | ')' | '*' | '_' | '`' | '~' | '\\' | '<' | '>' | '#' | '|'
+            );
+            escaped.then_some('\\').into_iter().chain(std::iter::once(c))
+        })
+        .collect()
+}
+
+pub fn query_post_text(host: &str, title: &str, slug: &str, id: i64, asker: &str) -> String {
+    format!(
+        "[{}]({host}{}?for={asker})",
+        markdown_text(title),
+        query_preset::path(slug, id)
+    )
+}
+
+async fn query_post(
+    app: &App,
+    thread: &ThreadMeta,
+    asker: &Counter,
+    alias: Option<&str>,
+) -> anyhow::Result<Option<String>> {
+    let Some(alias) = alias.map(str::trim).filter(|a| !a.is_empty()) else {
+        return Ok(Some(format!(
+            "Save a query at {}/query, then call it with ggbot q (name).",
+            app.cfg.host_url
+        )));
+    };
+    if cooling_down(thread.id) {
+        return Ok(None);
+    }
+    let Some(found) = find_saved_query(app, alias).await else {
+        return Ok(Some(format!("I don't know a saved query called \"{alias}\".")));
+    };
+    let _ = sqlx::query("UPDATE query_preset SET uses = uses + 1 WHERE id = ?")
+        .bind(found.id)
+        .execute(&app.pool)
+        .await;
+    Ok(Some(query_post_text(
+        &app.cfg.host_url,
+        &found.title,
+        &found.slug,
+        found.id,
+        &asker.uuid,
+    )))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -241,5 +367,32 @@ mod tests {
         let m = FIRST_COUNT.captures("ggbot first_count  bob_1").unwrap();
         assert_eq!(m.get(1).unwrap().as_str().trim(), "bob_1");
         assert!(FIRST_COUNT.captures("ggbot first_count").unwrap().get(1).is_none());
+    }
+
+    #[test]
+    fn query_command_takes_an_alias() {
+        assert_eq!(
+            QUERY.captures("ggbot q nice-69s-4").unwrap().get(1).unwrap().as_str(),
+            "nice-69s-4"
+        );
+        assert_eq!(
+            QUERY
+                .captures("ggbot query Top counters")
+                .unwrap()
+                .get(1)
+                .unwrap()
+                .as_str(),
+            "Top counters"
+        );
+        assert!(QUERY.captures("ggbot q").unwrap().get(1).is_none());
+        assert!(QUERY.captures("ggbot quiet").is_none());
+    }
+
+    #[test]
+    fn query_posts_link_the_preset_and_escape_its_title() {
+        assert_eq!(
+            query_post_text("https://counting.gg", "[top] *counters*", "top-counters", 7, "u-1"),
+            r"[\[top\] \*counters\*](https://counting.gg/q/top-counters-7?for=u-1)"
+        );
     }
 }

@@ -14,6 +14,7 @@ mod http;
 mod jobs;
 mod macros;
 mod pool_guard;
+mod query;
 mod rank;
 mod redis_conn;
 mod routes;

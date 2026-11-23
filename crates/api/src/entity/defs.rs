@@ -2597,6 +2597,12 @@ pub static USER: Entity = Entity {
             hidden: false,
         },
         Column {
+            prop: "pref_query_boards",
+            column: "pref_query_boards",
+            kind: Kind::Str,
+            hidden: false,
+        },
+        Column {
             prop: "pref_post_font_size",
             column: "pref_post_font_size",
             kind: Kind::Num,

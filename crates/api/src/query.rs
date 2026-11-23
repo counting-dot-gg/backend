@@ -1,0 +1,1201 @@
+use crate::config::PostSearch;
+use crate::search::{Params, number_array, run, string_array};
+use anyhow::{Context, Result, bail};
+use post_codec::Flag;
+
+pub const MAX_DIMS: usize = 2;
+pub const DEFAULT_LIMIT: u32 = 25;
+pub const MAX_LIMIT: u32 = 500;
+pub const MAX_TIME_ROWS: u32 = 10_000;
+pub const DEFAULT_SERIES: u32 = 8;
+pub const MAX_SERIES: u32 = 20;
+pub(crate) const LOCAL_TIME: &str = "toDateTime(intDiv(tsUs, 1000000), 'America/New_York')";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Measure {
+    Posts,
+    Counts,
+    Mistakes,
+    Comments,
+    Counters,
+    Together,
+    RollTime,
+    Seconds,
+}
+
+impl Measure {
+    pub fn parse(s: Option<&str>) -> Measure {
+        match s {
+            Some("posts") => Measure::Posts,
+            Some("mistakes") => Measure::Mistakes,
+            Some("comments") => Measure::Comments,
+            Some("counters") => Measure::Counters,
+            Some("together") => Measure::Together,
+            Some("rollTime") => Measure::RollTime,
+            Some("seconds") => Measure::Seconds,
+            _ => Measure::Counts,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Measure::Posts => "posts",
+            Measure::Counts => "counts",
+            Measure::Mistakes => "mistakes",
+            Measure::Comments => "comments",
+            Measure::Counters => "counters",
+            Measure::Together => "together",
+            Measure::RollTime => "rollTime",
+            Measure::Seconds => "seconds",
+        }
+    }
+
+    fn sql(self) -> String {
+        let is_count = Flag::IsCount.bit();
+        let valid = Flag::Valid.bit();
+        match self {
+            Measure::Posts => "count()".into(),
+            Measure::Counts => format!("countIf(bitAnd(flags, {}) = {})", is_count | valid, is_count | valid),
+            Measure::Mistakes => format!("countIf(bitAnd(flags, {}) = {is_count})", is_count | valid),
+            Measure::Comments => format!("countIf(bitAnd(flags, {}) != 0)", Flag::HasComment.bit()),
+            Measure::Counters => "uniqExact(authorId)".into(),
+            Measure::Together => "sum(n)".into(),
+            Measure::RollTime => "max(id)".into(),
+            Measure::Seconds => "uniqExact(intDiv(tsUs, 1000000)) * 1000".into(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Dim {
+    Counter,
+    Thread,
+    Year,
+    Month,
+    Week,
+    Day,
+    Hour,
+    HourOfDay,
+    Weekday,
+    LastDigit,
+    LastTwo,
+    Range,
+    Partner,
+    Pair,
+}
+
+pub const RANGE_SIZES: [i64; 4] = [1_000, 10_000, 100_000, 1_000_000];
+pub const DEFAULT_RANGE: i64 = 1_000;
+
+impl Dim {
+    pub fn parse(s: &str) -> Option<Dim> {
+        Some(match s {
+            "counter" => Dim::Counter,
+            "thread" => Dim::Thread,
+            "year" => Dim::Year,
+            "month" => Dim::Month,
+            "week" => Dim::Week,
+            "day" => Dim::Day,
+            "hour" => Dim::Hour,
+            "hourOfDay" => Dim::HourOfDay,
+            "weekday" => Dim::Weekday,
+            "lastDigit" => Dim::LastDigit,
+            "lastTwo" => Dim::LastTwo,
+            "range" => Dim::Range,
+            "partner" => Dim::Partner,
+            "pair" => Dim::Pair,
+            _ => return None,
+        })
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Dim::Counter => "counter",
+            Dim::Thread => "thread",
+            Dim::Year => "year",
+            Dim::Month => "month",
+            Dim::Week => "week",
+            Dim::Day => "day",
+            Dim::Hour => "hour",
+            Dim::HourOfDay => "hourOfDay",
+            Dim::Weekday => "weekday",
+            Dim::LastDigit => "lastDigit",
+            Dim::LastTwo => "lastTwo",
+            Dim::Range => "range",
+            Dim::Partner => "partner",
+            Dim::Pair => "pair",
+        }
+    }
+
+    fn sql(self) -> String {
+        match self {
+            Dim::Counter => "authorUUID".into(),
+            Dim::Thread => "threadId".into(),
+            Dim::Year => format!("toYear({LOCAL_TIME})"),
+            Dim::Month => format!("toStartOfMonth({LOCAL_TIME})"),
+            Dim::Week => format!("toStartOfWeek({LOCAL_TIME}, 0)"),
+            Dim::Day => format!("toDate({LOCAL_TIME})"),
+            Dim::Hour => format!("formatDateTime(toStartOfHour({LOCAL_TIME}), '%Y-%m-%d %H:00')"),
+            Dim::HourOfDay => format!("toHour({LOCAL_TIME})"),
+            Dim::Weekday => format!("toDayOfWeek({LOCAL_TIME})"),
+            Dim::LastDigit => "validCountNumber % 10".into(),
+            Dim::LastTwo => "validCountNumber % 100".into(),
+            Dim::Range => "intDiv(validCountNumber, {range:Int64}) * {range:Int64}".into(),
+            Dim::Partner | Dim::Pair => "authorUUID".into(),
+        }
+    }
+
+    fn rollup_sql(self) -> Option<String> {
+        Some(match self {
+            Dim::Counter => "authorUUID".into(),
+            Dim::Thread => "threadId".into(),
+            Dim::Year => "toYear(hour)".into(),
+            Dim::Month => "toStartOfMonth(hour)".into(),
+            Dim::Week => "toStartOfWeek(hour, 0)".into(),
+            Dim::Day => "toDate(hour)".into(),
+            Dim::Hour => "formatDateTime(hour, '%Y-%m-%d %H:00')".into(),
+            Dim::HourOfDay => "toHour(hour)".into(),
+            Dim::Weekday => "toDayOfWeek(hour)".into(),
+            _ => return None,
+        })
+    }
+
+    fn partner_sql(self) -> Option<String> {
+        Some(match self {
+            Dim::Counter => "me".into(),
+            Dim::Partner => "other".into(),
+            Dim::Pair => "concat(toString(least(me, other)), '|', toString(greatest(me, other)))".into(),
+            Dim::Thread => "threadId".into(),
+            Dim::Year => "toYear(day)".into(),
+            Dim::Month => "toStartOfMonth(day)".into(),
+            Dim::Week => "toStartOfWeek(day, 0)".into(),
+            Dim::Day => "day".into(),
+            Dim::Weekday => "toDayOfWeek(day)".into(),
+            _ => return None,
+        })
+    }
+
+    pub fn is_entity(self) -> bool {
+        matches!(self, Dim::Counter | Dim::Thread | Dim::Partner | Dim::Pair)
+    }
+
+    pub fn is_person(self) -> bool {
+        matches!(self, Dim::Counter | Dim::Partner)
+    }
+
+    pub fn is_numeric(self) -> bool {
+        matches!(self, Dim::LastDigit | Dim::LastTwo | Dim::Range)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum Pattern {
+    Palindrome,
+    Repdigit,
+    Straight,
+    EndsWith(String),
+    Contains(String),
+    MultipleOf(i64),
+}
+
+fn digit_arg(arg: &str) -> Option<String> {
+    (!arg.is_empty() && arg.len() <= 18 && arg.chars().all(|c| c.is_ascii_digit())).then(|| arg.to_owned())
+}
+
+impl Pattern {
+    pub fn parse(kind: Option<&str>, arg: Option<&str>) -> Option<Pattern> {
+        let arg = arg.map(str::trim).unwrap_or_default();
+        match kind? {
+            "palindrome" => Some(Pattern::Palindrome),
+            "repdigit" => Some(Pattern::Repdigit),
+            "straight" => Some(Pattern::Straight),
+            "endsWith" => digit_arg(arg).map(Pattern::EndsWith),
+            "contains" => digit_arg(arg).map(Pattern::Contains),
+            "multipleOf" => arg.parse::<i64>().ok().filter(|n| *n >= 2).map(Pattern::MultipleOf),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Sort {
+    ValueDesc,
+    ValueAsc,
+    KeyAsc,
+    KeyDesc,
+}
+
+impl Sort {
+    pub fn parse(s: Option<&str>, dims: &[Dim]) -> Sort {
+        match s {
+            Some("valueAsc") => Sort::ValueAsc,
+            Some("valueDesc") => Sort::ValueDesc,
+            Some("keyAsc") => Sort::KeyAsc,
+            Some("keyDesc") => Sort::KeyDesc,
+            _ if dims.first().is_some_and(|d| !d.is_entity()) => Sort::KeyAsc,
+            _ => Sort::ValueDesc,
+        }
+    }
+
+    fn sql(self, dims: usize) -> String {
+        let keys: Vec<String> = (1..=dims).map(|i| format!("k{i}")).collect();
+        let by = |dir: &str| keys.iter().map(|k| format!("{k} {dir}")).collect::<Vec<_>>().join(", ");
+        match self {
+            Sort::ValueDesc => [vec!["v DESC".to_owned()], keys].concat().join(", "),
+            Sort::ValueAsc => [vec!["v ASC".to_owned()], keys].concat().join(", "),
+            Sort::KeyAsc => by("ASC"),
+            Sort::KeyDesc => by("DESC"),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Query {
+    pub measure: Measure,
+    pub dims: Vec<Dim>,
+    pub threads: Vec<i64>,
+    pub authors: Vec<String>,
+    pub excluded: Vec<String>,
+    pub from_us: Option<u64>,
+    pub to_us: Option<u64>,
+    pub min: Option<i64>,
+    pub max: Option<i64>,
+    pub pattern: Option<Pattern>,
+    pub sort: Sort,
+    pub limit: u32,
+    pub series: u32,
+    pub range: i64,
+    pub author_ids: Vec<i64>,
+    pub excluded_ids: Vec<i64>,
+    pub roll: i64,
+}
+
+pub const ROLL_SIZES: [i64; 5] = [100, 1_000, 10_000, 100_000, 1_000_000];
+pub const DEFAULT_ROLL: i64 = 1_000;
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Invalid {
+    TooManyDims,
+    RepeatedDim,
+    CountersByCounter,
+    MistakesByNumber,
+    PartnerShape,
+    RollShape,
+    SecondsShape,
+}
+
+pub fn validate(q: &Query) -> Result<(), Invalid> {
+    if q.dims.len() > MAX_DIMS {
+        return Err(Invalid::TooManyDims);
+    }
+    if q.dims.len() == 2 && q.dims[0] == q.dims[1] {
+        return Err(Invalid::RepeatedDim);
+    }
+    if q.measure == Measure::Counters && q.dims.contains(&Dim::Counter) {
+        return Err(Invalid::CountersByCounter);
+    }
+    let numbered = q.min.is_some() || q.max.is_some() || q.pattern.is_some() || q.dims.iter().any(|d| d.is_numeric());
+    if q.measure == Measure::Mistakes && numbered {
+        return Err(Invalid::MistakesByNumber);
+    }
+    if q.measure == Measure::RollTime {
+        let one_axis = match q.dims.as_slice() {
+            [] => true,
+            [d] => !d.is_entity() && !matches!(d, Dim::HourOfDay | Dim::Weekday | Dim::LastDigit | Dim::LastTwo),
+            _ => false,
+        };
+        if q.threads.len() != 1 || !one_axis || q.pattern.is_some() {
+            return Err(Invalid::RollShape);
+        }
+    }
+    if q.measure == Measure::Seconds && (q.authors.len() != 1 || q.dims.iter().any(|d| d.is_entity() || d.is_numeric()))
+    {
+        return Err(Invalid::SecondsShape);
+    }
+    let partnered = q.dims.iter().any(|d| matches!(d, Dim::Partner | Dim::Pair));
+    if q.measure == Measure::Together {
+        let pair_with_person = q.dims.contains(&Dim::Pair) && q.dims.iter().any(|d| d.is_person());
+        if numbered || pair_with_person || q.dims.iter().any(|d| d.partner_sql().is_none()) {
+            return Err(Invalid::PartnerShape);
+        }
+    } else if partnered {
+        return Err(Invalid::PartnerShape);
+    }
+    Ok(())
+}
+
+pub fn row_limit(q: &Query) -> u32 {
+    let time_only = !q.dims.is_empty() && q.dims.iter().all(|d| !d.is_entity());
+    let series_split = split_series(q).is_some();
+    if time_only || series_split {
+        MAX_TIME_ROWS
+    } else {
+        q.limit.clamp(1, MAX_LIMIT)
+    }
+}
+
+fn split_series(q: &Query) -> Option<Dim> {
+    match q.dims.as_slice() {
+        [a, b] if a.is_entity() != b.is_entity() => Some(if a.is_entity() { *a } else { *b }),
+        _ => None,
+    }
+}
+
+pub(crate) fn repdigits() -> Vec<i64> {
+    (2..=18u32)
+        .flat_map(|len| {
+            let ones = (10i64.pow(len) - 1) / 9;
+            (1..=9).map(move |d| d * ones)
+        })
+        .collect()
+}
+
+pub(crate) fn straights() -> Vec<i64> {
+    let mut out = Vec::new();
+    for len in 3..=10usize {
+        for start in 0..=(10 - len) {
+            let up: String = (start..start + len).map(|d| char::from(b'0' + d as u8)).collect();
+            let down: String = up.chars().rev().collect();
+            for s in [up, down] {
+                if !s.starts_with('0') {
+                    out.push(s.parse().unwrap_or_default());
+                }
+            }
+        }
+    }
+    out.sort_unstable();
+    out
+}
+
+fn number_conditions(q: &Query, conds: &mut Vec<String>, params: &mut Params) {
+    let numbered = q.min.is_some() || q.max.is_some() || q.pattern.is_some() || q.dims.iter().any(|d| d.is_numeric());
+    if q.dims.contains(&Dim::Range) {
+        params.push(("param_range", q.range.to_string()));
+    }
+    if !numbered {
+        return;
+    }
+    let valid_count = Flag::IsCount.bit() | Flag::Valid.bit();
+    conds.push(format!("bitAnd(flags, {valid_count}) = {valid_count}"));
+    if let Some(min) = q.min {
+        conds.push("validCountNumber >= {min:Int64}".into());
+        params.push(("param_min", min.to_string()));
+    }
+    if let Some(max) = q.max {
+        conds.push("validCountNumber <= {max:Int64}".into());
+        params.push(("param_max", max.to_string()));
+    }
+    match &q.pattern {
+        None => {}
+        Some(Pattern::Palindrome) => conds
+            .push("validCountNumber >= 10 AND toString(validCountNumber) = reverse(toString(validCountNumber))".into()),
+        Some(Pattern::Repdigit) => {
+            conds.push("validCountNumber IN {repdigits:Array(Int64)}".into());
+            params.push(("param_repdigits", number_array(&repdigits())));
+        }
+        Some(Pattern::Straight) => {
+            conds.push("validCountNumber IN {straights:Array(Int64)}".into());
+            params.push(("param_straights", number_array(&straights())));
+        }
+        Some(Pattern::Contains(digits)) => {
+            conds.push("position(toString(validCountNumber), {digits:String}) > 0".into());
+            params.push(("param_digits", digits.clone()));
+        }
+        Some(Pattern::EndsWith(suffix)) => {
+            conds.push("endsWith(toString(validCountNumber), {suffix:String})".into());
+            params.push(("param_suffix", suffix.clone()));
+        }
+        Some(Pattern::MultipleOf(n)) => {
+            conds.push("validCountNumber % {multiple:Int64} = 0".into());
+            params.push(("param_multiple", n.to_string()));
+        }
+    }
+}
+
+fn where_clause(q: &Query) -> (String, Params) {
+    let mut conds = vec![
+        "threadId IN {threads:Array(UInt16)}".to_owned(),
+        format!("bitAnd(flags, {}) = 0", Flag::Deleted.bit()),
+    ];
+    let mut params: Params = vec![("param_threads", number_array(&q.threads))];
+    if !q.authors.is_empty() {
+        conds.push("authorUUID IN {authors:Array(String)}".into());
+        params.push(("param_authors", string_array(&q.authors)));
+    }
+    if !q.excluded.is_empty() {
+        conds.push("authorUUID NOT IN {excluded:Array(String)}".into());
+        params.push(("param_excluded", string_array(&q.excluded)));
+    }
+    if let Some(from) = q.from_us {
+        conds.push("tsUs >= {from:UInt64}".into());
+        params.push(("param_from", from.to_string()));
+    }
+    if let Some(to) = q.to_us {
+        conds.push("tsUs < {to:UInt64}".into());
+        params.push(("param_to", to.to_string()));
+    }
+    number_conditions(q, &mut conds, &mut params);
+    (conds.join(" AND "), params)
+}
+
+fn assemble(q: &Query, from: &str, where_sql: &str, key: impl Fn(Dim) -> String) -> String {
+    let keys: Vec<String> = q
+        .dims
+        .iter()
+        .enumerate()
+        .map(|(i, d)| format!("{} AS k{}", key(*d), i + 1))
+        .collect();
+    let select = [keys, vec![format!("{} AS v", q.measure.sql())]].concat().join(", ");
+    let (group, order) = if q.dims.is_empty() {
+        (String::new(), String::new())
+    } else {
+        let ks = (1..=q.dims.len())
+            .map(|i| format!("k{i}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        (
+            format!(" GROUP BY {ks}"),
+            format!(" ORDER BY {}", q.sort.sql(q.dims.len())),
+        )
+    };
+    format!(
+        "SELECT {select} FROM {from} WHERE {where_sql}{group}{order} LIMIT {} FORMAT TSV",
+        row_limit(q) + 1
+    )
+}
+
+const PARTNERS_ONE_WAY: &str =
+    "(SELECT day, threadId, authorId AS me, partnerId AS other, n FROM partner_day FINAL WHERE authorId != partnerId)";
+const PARTNERS_BOTH_WAYS: &str = "(SELECT day, threadId, authorId AS me, partnerId AS other, n FROM partner_day FINAL \
+     WHERE authorId != partnerId UNION ALL SELECT day, threadId, partnerId AS me, authorId AS other, n FROM partner_day FINAL \
+     WHERE authorId != partnerId)";
+const ZONE_DAY: &str = "toDate(toDateTime(intDiv({{}:UInt64}, 1000000), 'America/New_York'))";
+
+fn zone_day(param: &str) -> String {
+    ZONE_DAY.replace("{}", param)
+}
+
+fn partner_sql(q: &Query, top_only: bool) -> (String, Params) {
+    let both = q.dims.iter().any(|d| d.is_person());
+    let from = if both { PARTNERS_BOTH_WAYS } else { PARTNERS_ONE_WAY };
+    let mut conds = vec!["threadId IN {threads:Array(UInt16)}".to_owned()];
+    let mut params: Params = vec![("param_threads", number_array(&q.threads))];
+    if !q.author_ids.is_empty() {
+        conds.push(if both {
+            "me IN {aids:Array(UInt32)}".into()
+        } else {
+            "(me IN {aids:Array(UInt32)} OR other IN {aids:Array(UInt32)})".into()
+        });
+        params.push(("param_aids", number_array(&q.author_ids)));
+    }
+    if !q.excluded_ids.is_empty() {
+        conds.push("me NOT IN {xids:Array(UInt32)} AND other NOT IN {xids:Array(UInt32)}".into());
+        params.push(("param_xids", number_array(&q.excluded_ids)));
+    }
+    if let Some(f) = q.from_us {
+        conds.push(format!("day >= {}", zone_day("from")));
+        params.push(("param_from", f.to_string()));
+    }
+    if let Some(t) = q.to_us {
+        conds.push(format!("day < {}", zone_day("to")));
+        params.push(("param_to", t.to_string()));
+    }
+    let mut where_sql = conds.join(" AND ");
+    if let Some(entity) = split_series(q).filter(|_| top_only) {
+        let k = entity.partner_sql().unwrap_or_default();
+        where_sql = format!(
+            "{where_sql} AND {k} IN (SELECT {k} FROM {from} WHERE {where_sql} GROUP BY {k} ORDER BY sum(n) DESC LIMIT {{series:UInt32}})"
+        );
+        params.push(("param_series", q.series.clamp(1, MAX_SERIES).to_string()));
+    }
+    (
+        assemble(q, from, &where_sql, |d| d.partner_sql().unwrap_or_default()),
+        params,
+    )
+}
+
+const ROLLUP: &str = "count_hour FINAL";
+const ZONE_HOUR: &str = "toStartOfHour(toDateTime(intDiv({{}:UInt64}, 1000000), 'America/New_York'))";
+
+fn rollup_measure(m: Measure) -> Option<&'static str> {
+    Some(match m {
+        Measure::Posts => "sum(posts)",
+        Measure::Counts => "sum(counts)",
+        Measure::Mistakes => "sum(mistakes)",
+        Measure::Comments => "sum(comments)",
+        Measure::Counters => "uniqExact(authorId)",
+        _ => return None,
+    })
+}
+
+pub fn uses_rollup(q: &Query) -> bool {
+    rollup_measure(q.measure).is_some()
+        && q.min.is_none()
+        && q.max.is_none()
+        && q.pattern.is_none()
+        && q.dims.iter().all(|d| d.rollup_sql().is_some())
+}
+
+fn rollup_sql(q: &Query, top_only: bool) -> (String, Params) {
+    let mut conds = vec!["threadId IN {threads:Array(UInt16)}".to_owned()];
+    let mut params: Params = vec![("param_threads", number_array(&q.threads))];
+    if !q.authors.is_empty() {
+        conds.push("authorUUID IN {authors:Array(String)}".into());
+        params.push(("param_authors", string_array(&q.authors)));
+    }
+    if !q.excluded.is_empty() {
+        conds.push("authorUUID NOT IN {excluded:Array(String)}".into());
+        params.push(("param_excluded", string_array(&q.excluded)));
+    }
+    if let Some(f) = q.from_us {
+        conds.push(format!("hour >= {}", ZONE_HOUR.replace("{}", "from")));
+        params.push(("param_from", f.to_string()));
+    }
+    if let Some(t) = q.to_us {
+        conds.push(format!("hour < {}", ZONE_HOUR.replace("{}", "to")));
+        params.push(("param_to", t.to_string()));
+    }
+    let mut where_sql = conds.join(" AND ");
+    let value = rollup_measure(q.measure).unwrap_or("sum(posts)");
+    if let Some(entity) = split_series(q).filter(|_| top_only) {
+        let k = entity.rollup_sql().unwrap_or_default();
+        where_sql = format!(
+            "{where_sql} AND {k} IN (SELECT {k} FROM {ROLLUP} WHERE {where_sql} GROUP BY {k} ORDER BY {value} DESC LIMIT {{series:UInt32}})"
+        );
+        params.push(("param_series", q.series.clamp(1, MAX_SERIES).to_string()));
+    }
+    let keys: Vec<String> = q
+        .dims
+        .iter()
+        .enumerate()
+        .map(|(i, d)| format!("{} AS k{}", d.rollup_sql().unwrap_or_default(), i + 1))
+        .collect();
+    let select = [keys, vec![format!("{value} AS v")]].concat().join(", ");
+    let (group, order) = if q.dims.is_empty() {
+        (String::new(), String::new())
+    } else {
+        let ks = (1..=q.dims.len())
+            .map(|i| format!("k{i}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        (
+            format!(" GROUP BY {ks}"),
+            format!(" ORDER BY {}", q.sort.sql(q.dims.len())),
+        )
+    };
+    (
+        format!(
+            "SELECT {select} FROM {ROLLUP} WHERE {where_sql}{group}{order} LIMIT {} FORMAT TSV",
+            row_limit(q) + 1
+        ),
+        params,
+    )
+}
+
+pub fn sql(q: &Query) -> (String, Params) {
+    grouped_sql(q, true)
+}
+
+fn grouped_sql(q: &Query, top_only: bool) -> (String, Params) {
+    if q.measure == Measure::Together {
+        return partner_sql(q, top_only);
+    }
+    if uses_rollup(q) {
+        return rollup_sql(q, top_only);
+    }
+    if q.measure == Measure::Seconds && q.dims.is_empty() {
+        let (where_sql, params) = where_clause(q);
+        return (
+            format!(
+                "SELECT sum(c) AS v FROM (SELECT intDiv(tsUs, 86400000000) AS dd, uniqExact(intDiv(tsUs, 1000000)) * 1000 AS c                  FROM post WHERE {where_sql} GROUP BY dd) FORMAT TSV"
+            ),
+            params,
+        );
+    }
+    let (mut where_sql, mut params) = where_clause(q);
+    if let Some(entity) = split_series(q).filter(|_| top_only) {
+        where_sql = format!(
+            "{where_sql} AND {key} IN (SELECT {key} FROM post WHERE {where_sql} GROUP BY {key} ORDER BY {m} DESC LIMIT {{series:UInt32}})",
+            key = entity.sql(),
+            m = q.measure.sql(),
+        );
+        params.push(("param_series", q.series.clamp(1, MAX_SERIES).to_string()));
+    }
+    (assemble(q, "post", &where_sql, |d| d.sql()), params)
+}
+
+pub fn has_totals(q: &Query) -> bool {
+    !q.dims.is_empty() && q.measure != Measure::RollTime && q.measure != Measure::Seconds
+}
+
+pub fn axis_index(q: &Query) -> Option<usize> {
+    split_series(q).and_then(|_| q.dims.iter().position(|d| !d.is_entity()))
+}
+
+pub fn totals_sql(q: &Query) -> Option<(String, Params)> {
+    if !has_totals(q) {
+        return None;
+    }
+    let (full, params) = grouped_sql(q, false);
+    let inner = &full[..full.rfind(" ORDER BY ")?];
+    let sql = match axis_index(q) {
+        Some(i) => {
+            let k = format!("k{}", i + 1);
+            format!("SELECT {k}, sum(v) FROM ({inner}) GROUP BY {k} FORMAT TSV")
+        }
+        None => format!("SELECT sum(v) FROM ({inner}) FORMAT TSV"),
+    };
+    Some((sql, params))
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Totals {
+    pub all: Option<u64>,
+    pub by_axis: Vec<Row>,
+}
+
+pub async fn totals(http: &reqwest::Client, cfg: &PostSearch, q: &Query) -> Result<Totals> {
+    let Some((sql, params)) = totals_sql(q) else {
+        return Ok(Totals::default());
+    };
+    let body = run(http, cfg, sql, &params).await?;
+    Ok(match axis_index(q) {
+        Some(_) => Totals {
+            all: None,
+            by_axis: parse_rows(&body, 1)?,
+        },
+        None => Totals {
+            all: Some(body.trim().parse().unwrap_or(0)),
+            by_axis: Vec::new(),
+        },
+    })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Row {
+    pub keys: Vec<String>,
+    pub value: u64,
+}
+
+pub fn parse_rows(body: &str, dims: usize) -> Result<Vec<Row>> {
+    body.lines()
+        .filter(|l| !l.is_empty())
+        .map(|line| {
+            let mut cells: Vec<&str> = line.split('\t').collect();
+            if cells.len() != dims + 1 {
+                bail!("clickhouse row {line:?}");
+            }
+            let value = cells
+                .pop()
+                .unwrap_or_default()
+                .parse()
+                .with_context(|| format!("value in {line:?}"))?;
+            Ok(Row {
+                keys: cells.into_iter().map(str::to_owned).collect(),
+                value,
+            })
+        })
+        .collect()
+}
+
+pub struct Outcome {
+    pub rows: Vec<Row>,
+    pub truncated: bool,
+}
+
+struct GroupEnd {
+    key: String,
+    last_id: u64,
+    number: i64,
+    ts_us: u64,
+}
+
+fn roll_ends_sql(q: &Query) -> (String, Params) {
+    let (where_sql, params) = where_clause(q);
+    let valid = Flag::IsCount.bit() | Flag::Valid.bit();
+    let key = q.dims.first().map_or_else(|| "0".to_owned(), |d| d.sql());
+    let sql = format!(
+        "SELECT {} AS k, max(id) AS last, argMax(validCountNumber, id), argMax(tsUs, id) FROM post \
+         WHERE {where_sql} AND bitAnd(flags, {valid}) = {valid} GROUP BY k ORDER BY k LIMIT {} FORMAT TSV",
+        key,
+        row_limit(q) + 1
+    );
+    (sql, params)
+}
+
+fn roll_starts_sql(thread: i64, targets: &[i64]) -> (String, Params) {
+    let valid = Flag::IsCount.bit() | Flag::Valid.bit();
+    (
+        format!(
+            "SELECT validCountNumber, id, tsUs FROM post WHERE threadId = {{t:UInt16}} \
+             AND bitAnd(flags, {valid}) = {valid} AND bitAnd(flags, {}) = 0 \
+             AND validCountNumber IN {{targets:Array(Int64)}} FORMAT TSV",
+            Flag::Deleted.bit()
+        ),
+        vec![
+            ("param_t", thread.to_string()),
+            ("param_targets", number_array(targets)),
+        ],
+    )
+}
+
+pub fn roll_value(end: (u64, u64), starts: &[(i64, u64, u64)], target: i64) -> Option<u64> {
+    let (end_id, end_ts) = end;
+    starts
+        .iter()
+        .filter(|(n, id, _)| *n == target && *id < end_id)
+        .max_by_key(|(_, id, _)| *id)
+        .map(|(_, _, ts)| end_ts.saturating_sub(*ts) / 1000)
+}
+
+async fn execute_roll(http: &reqwest::Client, cfg: &PostSearch, q: &Query) -> Result<Outcome> {
+    let (sql, params) = roll_ends_sql(q);
+    let body = run(http, cfg, sql, &params).await?;
+    let mut ends: Vec<GroupEnd> = Vec::new();
+    for line in body.lines().filter(|l| !l.is_empty()) {
+        let c: Vec<&str> = line.split('\t').collect();
+        if c.len() != 4 {
+            bail!("clickhouse row {line:?}");
+        }
+        ends.push(GroupEnd {
+            key: c[0].to_owned(),
+            last_id: c[1].parse()?,
+            number: c[2].parse()?,
+            ts_us: c[3].parse()?,
+        });
+    }
+    let limit = row_limit(q) as usize;
+    let truncated = ends.len() > limit;
+    ends.truncate(limit);
+    let mut targets: Vec<i64> = ends.iter().map(|e| e.number - q.roll).filter(|n| *n >= 0).collect();
+    targets.sort_unstable();
+    targets.dedup();
+    let thread = q.threads.first().copied().unwrap_or_default();
+    let (sql, params) = roll_starts_sql(thread, &targets);
+    let starts: Vec<(i64, u64, u64)> = run(http, cfg, sql, &params)
+        .await?
+        .lines()
+        .filter_map(|l| {
+            let mut c = l.split('\t');
+            Some((
+                c.next()?.parse().ok()?,
+                c.next()?.parse().ok()?,
+                c.next()?.parse().ok()?,
+            ))
+        })
+        .collect();
+    let mut rows: Vec<Row> = ends
+        .into_iter()
+        .filter_map(|e| {
+            let value = roll_value((e.last_id, e.ts_us), &starts, e.number - q.roll)?;
+            Some(Row {
+                keys: if q.dims.is_empty() { Vec::new() } else { vec![e.key] },
+                value,
+            })
+        })
+        .collect();
+    sort_rows(&mut rows, q.sort);
+    Ok(Outcome { rows, truncated })
+}
+
+fn sort_rows(rows: &mut [Row], sort: Sort) {
+    match sort {
+        Sort::ValueDesc => rows.sort_by(|a, b| b.value.cmp(&a.value).then_with(|| a.keys.cmp(&b.keys))),
+        Sort::ValueAsc => rows.sort_by(|a, b| a.value.cmp(&b.value).then_with(|| a.keys.cmp(&b.keys))),
+        Sort::KeyAsc => {}
+        Sort::KeyDesc => rows.reverse(),
+    }
+}
+
+pub async fn execute(http: &reqwest::Client, cfg: &PostSearch, q: &Query) -> Result<Outcome> {
+    if q.measure == Measure::RollTime {
+        return execute_roll(http, cfg, q).await;
+    }
+    let (sql, params) = sql(q);
+    let mut rows = parse_rows(&run(http, cfg, sql, &params).await?, q.dims.len())?;
+    let limit = row_limit(q) as usize;
+    let truncated = rows.len() > limit;
+    rows.truncate(limit);
+    Ok(Outcome { rows, truncated })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn query(measure: Measure, dims: Vec<Dim>) -> Query {
+        Query {
+            measure,
+            dims,
+            threads: vec![1, 2],
+            authors: vec![],
+            excluded: vec![],
+            from_us: None,
+            to_us: None,
+            min: None,
+            max: None,
+            pattern: None,
+            sort: Sort::ValueDesc,
+            limit: DEFAULT_LIMIT,
+            series: DEFAULT_SERIES,
+            range: DEFAULT_RANGE,
+            author_ids: vec![],
+            excluded_ids: vec![],
+            roll: DEFAULT_ROLL,
+        }
+    }
+
+    fn param<'a>(params: &'a Params, key: &str) -> Option<&'a str> {
+        params.iter().find(|(k, _)| *k == key).map(|(_, v)| v.as_str())
+    }
+
+    #[test]
+    fn private_columns_never_appear() {
+        let dims = [
+            Dim::Counter,
+            Dim::Thread,
+            Dim::Year,
+            Dim::Month,
+            Dim::Week,
+            Dim::Day,
+            Dim::Hour,
+            Dim::HourOfDay,
+            Dim::Weekday,
+            Dim::LastDigit,
+            Dim::LastTwo,
+            Dim::Range,
+        ];
+        let measures = [
+            Measure::Posts,
+            Measure::Counts,
+            Measure::Mistakes,
+            Measure::Comments,
+            Measure::Counters,
+        ];
+        for m in measures {
+            for d in dims {
+                let mut q = query(m, vec![d]);
+                q.pattern = Some(Pattern::Repdigit);
+                q.authors = vec!["a".into()];
+                q.excluded = vec!["b".into()];
+                assert!(!sql(&q).0.contains("phy"), "{m:?} {d:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn counts_and_mistakes_match_the_stats_service() {
+        let both = Flag::IsCount.bit() | Flag::Valid.bit();
+        assert_eq!(
+            Measure::Counts.sql(),
+            format!("countIf(bitAnd(flags, {both}) = {both})")
+        );
+        assert_eq!(
+            Measure::Mistakes.sql(),
+            format!("countIf(bitAnd(flags, {both}) = {})", Flag::IsCount.bit())
+        );
+    }
+
+    #[test]
+    fn deleted_posts_and_excluded_counters_are_left_out() {
+        let mut q = query(Measure::Counts, vec![Dim::Counter]);
+        q.excluded = vec!["banned-1".into()];
+        q.pattern = Some(Pattern::Palindrome);
+        let (s, params) = sql(&q);
+        assert!(s.contains(&format!("bitAnd(flags, {}) = 0", Flag::Deleted.bit())));
+        assert!(s.contains("authorUUID NOT IN {excluded:Array(String)}"));
+        assert_eq!(param(&params, "param_excluded"), Some("['banned-1']"));
+    }
+
+    #[test]
+    fn user_values_are_bound_parameters() {
+        let mut q = query(Measure::Counts, vec![Dim::Counter]);
+        q.authors = vec!["x'); DROP TABLE post; --".into()];
+        q.pattern = Some(Pattern::EndsWith("69".into()));
+        let (s, params) = sql(&q);
+        assert!(!s.contains("DROP") && !s.contains("'69'"));
+        assert_eq!(param(&params, "param_suffix"), Some("69"));
+    }
+
+    #[test]
+    fn patterns_validate_their_argument() {
+        assert_eq!(
+            Pattern::parse(Some("endsWith"), Some(" 420 ")),
+            Some(Pattern::EndsWith("420".into()))
+        );
+        assert_eq!(Pattern::parse(Some("endsWith"), Some("4a")), None);
+        assert_eq!(Pattern::parse(Some("multipleOf"), Some("1")), None);
+        assert_eq!(
+            Pattern::parse(Some("multipleOf"), Some("1000")),
+            Some(Pattern::MultipleOf(1000))
+        );
+        assert_eq!(Pattern::parse(Some("nonsense"), None), None);
+    }
+
+    #[test]
+    fn measure_names_round_trip() {
+        for m in [
+            Measure::Posts,
+            Measure::Counts,
+            Measure::Mistakes,
+            Measure::Comments,
+            Measure::Counters,
+            Measure::Together,
+            Measure::RollTime,
+            Measure::Seconds,
+        ] {
+            assert_eq!(Measure::parse(Some(m.name())), m);
+        }
+    }
+
+    #[test]
+    fn time_posting_counts_distinct_seconds_from_posts() {
+        let mut q = query(Measure::Seconds, vec![Dim::Month]);
+        assert_eq!(validate(&q), Err(Invalid::SecondsShape));
+        q.authors = vec!["a".into()];
+        assert_eq!(validate(&q), Ok(()));
+        let (s, _) = sql(&q);
+        assert!(
+            !uses_rollup(&q) && s.contains("uniqExact(intDiv(tsUs, 1000000)) * 1000 AS v") && s.contains("FROM post")
+        );
+        q.dims = vec![];
+        assert!(sql(&q).0.contains("GROUP BY dd"));
+        q.dims = vec![Dim::Counter];
+        assert_eq!(validate(&q), Err(Invalid::SecondsShape));
+    }
+
+    #[test]
+    fn simple_shapes_read_the_hourly_rollup() {
+        let mut q = query(Measure::Counts, vec![Dim::Month, Dim::Counter]);
+        q.from_us = Some(1);
+        q.excluded = vec!["b".into()];
+        let (s, params) = sql(&q);
+        assert!(s.contains("FROM count_hour FINAL") && !s.contains("FROM post"));
+        assert!(s.contains("sum(counts) AS v") && s.contains("toStartOfMonth(hour) AS k1"));
+        assert!(s.contains("hour >= toStartOfHour(toDateTime(intDiv({from:UInt64}"));
+        assert!(s.contains("authorUUID NOT IN {excluded:Array(String)}"));
+        assert_eq!(param(&params, "param_series"), Some("8"));
+        let mut numbered = query(Measure::Counts, vec![Dim::Counter]);
+        numbered.pattern = Some(Pattern::Palindrome);
+        assert!(!uses_rollup(&numbered) && sql(&numbered).0.contains("FROM post"));
+        assert!(!uses_rollup(&query(Measure::Counts, vec![Dim::LastDigit])));
+        assert!(!uses_rollup(&query(Measure::Together, vec![Dim::Pair])));
+    }
+
+    #[test]
+    fn rolling_time_needs_one_thread_and_one_axis() {
+        let mut q = query(Measure::RollTime, vec![Dim::Month]);
+        q.threads = vec![1];
+        assert_eq!(validate(&q), Ok(()));
+        q.dims = vec![Dim::Range];
+        assert_eq!(validate(&q), Ok(()));
+        q.dims = vec![Dim::Counter];
+        assert_eq!(validate(&q), Err(Invalid::RollShape));
+        q.dims = vec![Dim::Month, Dim::Counter];
+        assert_eq!(validate(&q), Err(Invalid::RollShape));
+        q.dims = vec![];
+        assert_eq!(validate(&q), Ok(()));
+        q.dims = vec![Dim::Month];
+        q.threads = vec![1, 2];
+        assert_eq!(validate(&q), Err(Invalid::RollShape));
+    }
+
+    #[test]
+    fn rolling_time_uses_the_latest_earlier_count_with_that_number() {
+        let starts = [(900, 10, 1_000_000), (900, 50, 4_000_000), (900, 99, 9_000_000)];
+        assert_eq!(roll_value((60, 10_000_000), &starts, 900), Some(6_000));
+        assert_eq!(roll_value((60, 10_000_000), &starts, 800), None);
+        assert_eq!(roll_value((5, 10_000_000), &starts, 900), None);
+    }
+
+    #[test]
+    fn rolling_ends_are_valid_counts_grouped_by_the_axis() {
+        let mut q = query(Measure::RollTime, vec![Dim::Range]);
+        q.threads = vec![3];
+        let (s, params) = roll_ends_sql(&q);
+        assert!(
+            s.contains("max(id) AS last") && s.contains("argMax(tsUs, id)") && s.contains("intDiv(validCountNumber")
+        );
+        assert_eq!(param(&params, "param_range"), Some("1000"));
+    }
+
+    #[test]
+    fn together_reads_the_partner_summary() {
+        let mut q = query(Measure::Together, vec![Dim::Counter, Dim::Partner]);
+        q.author_ids = vec![80];
+        q.excluded_ids = vec![9];
+        q.from_us = Some(1);
+        let (s, params) = sql(&q);
+        assert!(s.contains("FROM partner_day FINAL") && s.contains("UNION ALL") && !s.contains("FROM post"));
+        assert!(s.contains("me IN {aids:Array(UInt32)}") && s.contains("other NOT IN {xids:Array(UInt32)}"));
+        assert!(s.contains("day >= toDate(toDateTime(intDiv({from:UInt64}"));
+        assert_eq!(param(&params, "param_aids"), Some("[80]"));
+        let pairs = sql(&query(Measure::Together, vec![Dim::Pair])).0;
+        assert!(!pairs.contains("UNION ALL") && pairs.contains("least(me, other)"));
+    }
+
+    #[test]
+    fn partner_shapes_are_validated() {
+        assert_eq!(
+            validate(&query(Measure::Together, vec![Dim::Month, Dim::Partner])),
+            Ok(())
+        );
+        assert_eq!(
+            validate(&query(Measure::Counts, vec![Dim::Partner])),
+            Err(Invalid::PartnerShape)
+        );
+        assert_eq!(
+            validate(&query(Measure::Together, vec![Dim::HourOfDay])),
+            Err(Invalid::PartnerShape)
+        );
+        assert_eq!(
+            validate(&query(Measure::Together, vec![Dim::Pair, Dim::Counter])),
+            Err(Invalid::PartnerShape)
+        );
+        let mut numbered = query(Measure::Together, vec![Dim::Counter]);
+        numbered.pattern = Some(Pattern::Palindrome);
+        assert_eq!(validate(&numbered), Err(Invalid::PartnerShape));
+    }
+
+    #[test]
+    fn straights_run_up_or_down_without_leading_zeros() {
+        let all = straights();
+        assert!(
+            all.contains(&123) && all.contains(&9876) && all.contains(&123_456_789) && all.contains(&9_876_543_210)
+        );
+        assert!(all.contains(&210) && !all.contains(&12) && !all.contains(&135) && !all.contains(&12_345_678_901));
+        assert!(all.iter().all(|n| *n >= 100));
+    }
+
+    #[test]
+    fn number_dims_restrict_to_valid_counts_and_bind_the_range() {
+        let mut q = query(Measure::Posts, vec![Dim::Range]);
+        q.range = 10_000;
+        let (s, params) = sql(&q);
+        let both = Flag::IsCount.bit() | Flag::Valid.bit();
+        assert!(s.contains(&format!("bitAnd(flags, {both}) = {both}")));
+        assert!(s.contains("intDiv(validCountNumber, {range:Int64})"));
+        assert_eq!(param(&params, "param_range"), Some("10000"));
+        assert!(param(&sql(&query(Measure::Posts, vec![Dim::LastTwo])).1, "param_range").is_none());
+    }
+
+    #[test]
+    fn contains_binds_its_digits() {
+        let mut q = query(Measure::Counts, vec![]);
+        q.pattern = Pattern::parse(Some("contains"), Some("420"));
+        let (s, params) = sql(&q);
+        assert!(s.contains("position(toString(validCountNumber), {digits:String}) > 0"));
+        assert_eq!(param(&params, "param_digits"), Some("420"));
+        assert_eq!(Pattern::parse(Some("contains"), Some("")), None);
+    }
+
+    #[test]
+    fn repdigits_cover_every_length_from_two_digits() {
+        let all = repdigits();
+        assert_eq!(all.len(), 17 * 9);
+        assert!(all.contains(&11) && all.contains(&777) && all.contains(&999_999_999_999_999_999));
+        assert!(!all.contains(&7) && !all.contains(&121));
+    }
+
+    #[test]
+    fn number_filters_restrict_to_valid_counts() {
+        let mut q = query(Measure::Posts, vec![]);
+        assert!(!sql(&q).0.contains("validCountNumber"));
+        q.min = Some(1000);
+        let (s, _) = sql(&q);
+        let both = Flag::IsCount.bit() | Flag::Valid.bit();
+        assert!(
+            s.contains(&format!("bitAnd(flags, {both}) = {both}")) && s.contains("validCountNumber >= {min:Int64}")
+        );
+    }
+
+    #[test]
+    fn time_by_entity_keeps_only_the_top_series() {
+        let q = query(Measure::Counts, vec![Dim::Month, Dim::Counter]);
+        let (s, params) = sql(&q);
+        assert!(s.contains("authorUUID IN (SELECT authorUUID FROM count_hour FINAL WHERE"));
+        assert_eq!(param(&params, "param_series"), Some("8"));
+        assert_eq!(row_limit(&q), MAX_TIME_ROWS);
+        let pairs = query(Measure::Counts, vec![Dim::Counter, Dim::Thread]);
+        assert!(!sql(&pairs).0.contains("{series:UInt32}"));
+        assert_eq!(row_limit(&pairs), DEFAULT_LIMIT);
+    }
+
+    #[test]
+    fn shapes_are_validated() {
+        assert_eq!(
+            validate(&query(Measure::Counters, vec![Dim::Counter])),
+            Err(Invalid::CountersByCounter)
+        );
+        assert_eq!(
+            validate(&query(Measure::Counts, vec![Dim::Day, Dim::Day])),
+            Err(Invalid::RepeatedDim)
+        );
+        assert_eq!(
+            validate(&query(Measure::Counts, vec![Dim::Day, Dim::Counter, Dim::Thread])),
+            Err(Invalid::TooManyDims)
+        );
+        assert_eq!(validate(&query(Measure::Counters, vec![Dim::Month])), Ok(()));
+        assert_eq!(
+            validate(&query(Measure::Mistakes, vec![Dim::LastDigit])),
+            Err(Invalid::MistakesByNumber)
+        );
+    }
+
+    #[test]
+    fn sort_defaults_follow_the_first_dimension() {
+        assert_eq!(Sort::parse(None, &[Dim::Month]), Sort::KeyAsc);
+        assert_eq!(Sort::parse(None, &[Dim::Counter]), Sort::ValueDesc);
+        assert_eq!(Sort::ValueDesc.sql(2), "v DESC, k1, k2");
+        assert_eq!(Sort::KeyAsc.sql(1), "k1 ASC");
+    }
+
+    #[test]
+    fn totals_sum_every_group_not_just_the_shown_rows() {
+        let mut q = query(Measure::Counts, vec![Dim::Counter]);
+        q.sort = Sort::ValueAsc;
+        let (s, _) = totals_sql(&q).unwrap();
+        assert!(s.starts_with("SELECT sum(v) FROM (SELECT "));
+        assert!(!s.contains("LIMIT") && !s.contains("ORDER BY"));
+    }
+
+    #[test]
+    fn split_totals_cover_every_series_per_axis_key() {
+        let q = query(Measure::Counts, vec![Dim::Month, Dim::Thread]);
+        let (s, params) = totals_sql(&q).unwrap();
+        assert!(s.starts_with("SELECT k1, sum(v) FROM (") && s.contains("GROUP BY k1 FORMAT TSV"));
+        assert!(param(&params, "param_series").is_none());
+        let pairs = query(Measure::Together, vec![Dim::Month, Dim::Partner]);
+        assert!(totals_sql(&pairs).unwrap().0.contains("GROUP BY k1 FORMAT TSV"));
+    }
+
+    #[test]
+    fn durations_and_plain_totals_have_no_share_totals() {
+        assert!(totals_sql(&query(Measure::Posts, vec![])).is_none());
+        assert!(totals_sql(&query(Measure::RollTime, vec![Dim::Month])).is_none());
+    }
+
+    #[test]
+    fn totals_have_no_group_or_order() {
+        let (s, _) = sql(&query(Measure::Posts, vec![]));
+        assert!(!s.contains("GROUP BY") && !s.contains("ORDER BY"));
+    }
+
+    #[test]
+    fn rows_parse_and_reject_bad_shapes() {
+        assert_eq!(
+            parse_rows("a\t1\t5\nb\t2\t7\n", 2).unwrap(),
+            vec![
+                Row {
+                    keys: vec!["a".into(), "1".into()],
+                    value: 5
+                },
+                Row {
+                    keys: vec!["b".into(), "2".into()],
+                    value: 7
+                },
+            ]
+        );
+        assert!(parse_rows("a\t1\n", 2).is_err());
+    }
+}

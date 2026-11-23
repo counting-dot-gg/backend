@@ -980,6 +980,7 @@ CREATE TABLE `users` (
   `pref_pace_counts` int NOT NULL DEFAULT '100',
   `pref_pace_target_ms` int NOT NULL DEFAULT '0',
   `pref_chat_default` varchar(255) NOT NULL DEFAULT 'Hidden',
+  `pref_query_boards` varchar(16) NOT NULL DEFAULT 'Auto',
   `pref_post_font_size` smallint NOT NULL DEFAULT '16',
   `pref_milestones` tinyint NOT NULL DEFAULT '1',
   PRIMARY KEY (`uuid`),

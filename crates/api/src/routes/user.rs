@@ -22,7 +22,7 @@ pub fn routes() -> Router<AppState> {
         .route("/user/shop", get(shop))
 }
 
-const PREF_KEYS: [&str; 28] = [
+const PREF_KEYS: [&str; 29] = [
     "pref_discord_pings",
     "pref_online",
     "pref_load_from_bottom",
@@ -50,6 +50,7 @@ const PREF_KEYS: [&str; 28] = [
     "pref_pace_mode",
     "pref_pace_counts",
     "pref_chat_default",
+    "pref_query_boards",
     "pref_milestones",
 ];
 
@@ -139,6 +140,9 @@ pub fn validate_prefs(prefs: &Map<String, Value>) -> Result<bool, ()> {
     checks.push(("pref_pace_counts", !counts.is_null() && !whole_in_range));
     if let Some(cd) = get("pref_chat_default") {
         checks.push(("pref_chat_default", !one_of(cd, &CHAT_DEFAULT)));
+    }
+    if let Some(b) = get("pref_query_boards") {
+        checks.push(("pref_query_boards", !one_of(b, &QUERY_BOARDS)));
     }
     if let Some(m) = get("pref_milestones") {
         checks.push(("pref_milestones", !is_bool(m)));

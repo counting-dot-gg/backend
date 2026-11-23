@@ -82,7 +82,7 @@ fn is_day(s: &str) -> bool {
             .all(|(i, c)| i == 4 || i == 7 || c.is_ascii_digit())
 }
 
-async fn viewer(state: &AppState, user: Option<&crate::session::SessionUser>) -> ApiResult<Option<Value>> {
+pub(crate) async fn viewer(state: &AppState, user: Option<&crate::session::SessionUser>) -> ApiResult<Option<Value>> {
     match user {
         Some(u) => db::find_counter(state, &u.uuid).await,
         None => Ok(None),
@@ -648,7 +648,7 @@ fn quantile(v: &[f64], q: f64) -> f64 {
     }
 }
 
-fn distribution(records: &[&Value], custom: Option<f64>) -> Vec<Value> {
+fn distribution(records: &[&Value], custom: Option<f64>, excluded: &[String]) -> Vec<Value> {
     let mut by: Vec<(String, Vec<f64>)> = Vec::new();
     for r in records {
         let t = js_number(&r["time"]);
@@ -657,6 +657,9 @@ fn distribution(records: &[&Value], custom: Option<f64>) -> Vec<Value> {
         }
         for u in r["qualifiedCounters"].as_array().into_iter().flatten() {
             let u = js_string(u);
+            if excluded.contains(&u) {
+                continue;
+            }
             match by.iter_mut().find(|x| x.0 == u) {
                 Some(s) => s.1.push(t),
                 None => by.push((u, vec![t])),
@@ -685,7 +688,7 @@ fn distribution(records: &[&Value], custom: Option<f64>) -> Vec<Value> {
     out.into_iter().map(|x| x.1).collect()
 }
 
-fn hall_of_speed(records: &[&Value]) -> Vec<Value> {
+fn hall_of_speed(records: &[&Value], excluded: &[String]) -> Vec<Value> {
     let mut best: Vec<(String, &Value)> = Vec::new();
     for r in records {
         let t = js_number(&r["time"]);
@@ -694,6 +697,9 @@ fn hall_of_speed(records: &[&Value]) -> Vec<Value> {
         }
         for u in r["qualifiedCounters"].as_array().into_iter().flatten() {
             let u = js_string(u);
+            if excluded.contains(&u) {
+                continue;
+            }
             match best.iter_mut().find(|x| x.0 == u) {
                 Some(slot) => {
                     if t < js_number(&slot.1["time"]) {
@@ -844,7 +850,11 @@ async fn thread_stats_details(
         .map(|a| a.iter().filter_map(|u| u.as_str().map(str::to_owned)).collect())
         .unwrap_or_default();
     let has_sel = !selected.is_empty();
-    let mut sorted: Vec<&Value> = records.iter().collect();
+    let solo = body.get("solo").as_bool() == Some(true);
+    let mut sorted: Vec<&Value> = records
+        .iter()
+        .filter(|r| !solo || r["qualifiedCounters"].as_array().is_some_and(|q| q.len() == 1))
+        .collect();
     sorted.sort_by(|a, b| time_of(a).partial_cmp(&time_of(b)).unwrap_or(std::cmp::Ordering::Equal));
     let filtered: Vec<&Value> = if has_sel {
         sorted
@@ -868,12 +878,13 @@ async fn thread_stats_details(
         .as_f64()
         .filter(|f| f.is_finite())
         .map(|f| f.clamp(0.0, 100.0) / 100.0);
-    let dist = distribution(base, custom);
-    let dist_real = distribution(&real, custom);
-    let dist_fake = distribution(&fake, custom);
-    let hall = hall_of_speed(base);
-    let hall_real = hall_of_speed(&real);
-    let hall_fake = hall_of_speed(&fake);
+    let excluded = crate::routes::stats_query::banned(&state).await?;
+    let dist = distribution(base, custom, &excluded);
+    let dist_real = distribution(&real, custom, &excluded);
+    let dist_fake = distribution(&fake, custom, &excluded);
+    let hall = hall_of_speed(base, &excluded);
+    let hall_real = hall_of_speed(&real, &excluded);
+    let hall_fake = hall_of_speed(&fake, &excluded);
     let mut composed: Vec<Value> = if has_sel && kind == "splitSpeed" {
         compose_split_pages(&real, &fake, 50)
     } else {
@@ -2125,16 +2136,36 @@ async fn by_number(State(state): State<AppState>, body: JsonBody) -> ApiResult<R
     search_result(&state, posts).await
 }
 
-fn is_staff(viewer: Option<&Value>) -> bool {
+pub(crate) fn is_staff(viewer: Option<&Value>) -> bool {
     viewer.is_some_and(|c| has_role(c, "admin") || has_role(c, "mod"))
 }
 
-struct VisibleThread {
-    id: i64,
-    uuid: String,
+pub(crate) struct VisibleThread {
+    pub(crate) id: i64,
+    pub(crate) uuid: String,
+    pub(crate) double: bool,
+    pub(crate) counting: bool,
+    pub(crate) name: String,
+    pub(crate) title: String,
+    pub(crate) color: String,
+    pub(crate) split: Option<SplitShape>,
 }
 
-async fn visible_threads(state: &AppState, viewer: Option<&Value>) -> ApiResult<Vec<VisibleThread>> {
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct SplitShape {
+    pub(crate) size: i64,
+    pub(crate) offset: i64,
+}
+
+fn split_shape(t: &Value) -> Option<SplitShape> {
+    let size = t["countsPerSplit"].as_i64().filter(|n| *n > 0)?;
+    (t["resetOnMistakes"] != json!(true)).then(|| SplitShape {
+        size,
+        offset: t["splitOffset"].as_i64().unwrap_or(0),
+    })
+}
+
+pub(crate) async fn visible_threads(state: &AppState, viewer: Option<&Value>) -> ApiResult<Vec<VisibleThread>> {
     let rows = sqlx::query("SELECT * FROM thread").fetch_all(&state.pool).await?;
     Ok(rows
         .iter()
@@ -2144,12 +2175,18 @@ async fn visible_threads(state: &AppState, viewer: Option<&Value>) -> ApiResult<
             Some(VisibleThread {
                 id: t["id"].as_i64()?,
                 uuid: js_string(&t["uuid"]),
+                double: t["allowDoublePosts"] == json!(true),
+                counting: t["autoValidated"] == json!(true),
+                name: js_string(&t["name"]),
+                title: js_string(&t["title"]),
+                color: js_string(&t["color1"]),
+                split: split_shape(&t),
             })
         })
         .collect())
 }
 
-fn searchable_thread_ids(visible: &[VisibleThread], wanted: &[String]) -> Vec<i64> {
+pub(crate) fn searchable_thread_ids(visible: &[VisibleThread], wanted: &[String]) -> Vec<i64> {
     visible
         .iter()
         .filter(|t| wanted.is_empty() || wanted.contains(&t.uuid))
@@ -2186,13 +2223,13 @@ fn search_unavailable(e: anyhow::Error) -> ApiError {
     bare(StatusCode::SERVICE_UNAVAILABLE)
 }
 
-fn strings(v: &Value) -> Vec<String> {
+pub(crate) fn strings(v: &Value) -> Vec<String> {
     v.as_array()
         .map(|a| a.iter().filter_map(Value::as_str).map(str::to_owned).collect())
         .unwrap_or_default()
 }
 
-fn ms_to_us(v: &Value) -> Option<u64> {
+pub(crate) fn ms_to_us(v: &Value) -> Option<u64> {
     v.as_f64()
         .filter(|ms| ms.is_finite() && *ms >= 0.0)
         .map(|ms| (ms * 1000.0) as u64)
@@ -2215,7 +2252,7 @@ fn search_page(body: &JsonBody) -> (u64, search::Page) {
     (number, page)
 }
 
-fn js_i64(v: &Value) -> Option<i64> {
+pub(crate) fn js_i64(v: &Value) -> Option<i64> {
     match v {
         Value::Number(n) => n.as_i64(),
         Value::String(s) => s.trim().parse().ok(),

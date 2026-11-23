@@ -106,7 +106,7 @@ struct IdWindow {
     offset: u64,
 }
 
-type Params = Vec<(&'static str, String)>;
+pub(crate) type Params = Vec<(&'static str, String)>;
 
 pub fn clamp_needle(needle: &str) -> String {
     needle.trim().chars().take(MAX_NEEDLE_CHARS).collect()
@@ -161,15 +161,15 @@ fn word_regex(needle: &str, case_sensitive: bool) -> String {
     format!(r"{flags}(^|[^\pL\pN])(?:{})($|[^\pL\pN])", regex_escape(needle))
 }
 
-fn quote(s: &str) -> String {
+pub(crate) fn quote(s: &str) -> String {
     format!("'{}'", s.replace('\\', "\\\\").replace('\'', "\\'"))
 }
 
-fn string_array(items: &[String]) -> String {
+pub(crate) fn string_array(items: &[String]) -> String {
     format!("[{}]", items.iter().map(|s| quote(s)).collect::<Vec<_>>().join(","))
 }
 
-fn number_array(items: &[i64]) -> String {
+pub(crate) fn number_array(items: &[i64]) -> String {
     format!("[{}]", items.iter().map(i64::to_string).collect::<Vec<_>>().join(","))
 }
 
@@ -372,7 +372,7 @@ fn locate(histogram: &[(u64, u64)], order: Order, offset: u64, size: u64) -> Opt
     })
 }
 
-async fn run(http: &reqwest::Client, cfg: &PostSearch, sql: String, params: &Params) -> Result<String> {
+pub(crate) async fn run(http: &reqwest::Client, cfg: &PostSearch, sql: String, params: &Params) -> Result<String> {
     let res = http
         .post(&cfg.url)
         .query(&[("database", cfg.database.as_str())])
