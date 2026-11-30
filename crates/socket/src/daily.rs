@@ -19,8 +19,6 @@ pub struct Daily {
     pub total_posts: Option<i64>,
     pub last_updated: Option<String>,
     pub bank: Option<i64>,
-    pub robs: Vec<Value>,
-    pub rob_counters: Vec<CounterRef>,
 }
 
 fn entries_json(m: &IndexMap<String, Entry>) -> Value {
@@ -52,13 +50,6 @@ impl Daily {
             o.insert("last_updated".into(), json!(l));
         }
         Value::Object(o)
-    }
-
-    pub fn robs_json(&self) -> Value {
-        json!({
-            "robs": self.robs,
-            "counters": self.rob_counters.iter().map(|c| &c.json).collect::<Vec<_>>(),
-        })
     }
 
     pub fn add_count(&mut self, thread_uuid: &str, counter: &CounterRef) -> i64 {
@@ -257,37 +248,7 @@ pub async fn load(app: &App, upto_id: u64) -> anyhow::Result<Daily> {
         };
         d.bank = Some(bank);
     }
-
-    d.robs = today_robs(app, now).await?;
-    let uuids: Vec<String> = d
-        .robs
-        .iter()
-        .filter_map(|r| r["counterUUID"].as_str().map(str::to_owned))
-        .collect();
-    d.rob_counters = app.counters_of(&uuids).await;
     Ok(d)
-}
-
-pub async fn today_robs(app: &App, now: i64) -> anyhow::Result<Vec<Value>> {
-    let (start, _) = eastern_day_bounds(now);
-    let rows = sqlx::query(
-        "SELECT id, counterUUID, postUUID, CAST(moneyRobbed AS CHAR) AS moneyRobbed, timestamp FROM rob \
-         WHERE timestamp >= ? ORDER BY id",
-    )
-    .bind(start)
-    .fetch_all(&app.pool)
-    .await?;
-    Ok(rows.iter().map(rob_json).collect())
-}
-
-pub fn rob_json(r: &sqlx::mysql::MySqlRow) -> Value {
-    json!({
-        "id": r.get::<i32, _>("id"),
-        "counterUUID": r.get::<String, _>("counterUUID"),
-        "postUUID": r.get::<String, _>("postUUID"),
-        "moneyRobbed": r.get::<String, _>("moneyRobbed"),
-        "timestamp": r.get::<String, _>("timestamp"),
-    })
 }
 
 #[cfg(test)]

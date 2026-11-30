@@ -7,7 +7,7 @@ use crate::state::AppState;
 use axum::Router;
 use axum::extract::{Path, Query as UrlQuery, State};
 use axum::routing::get;
-use cgg_core::query_preset::{self, PUBLIC_FROM, PUBLIC_WHERE, TABLE_SQL};
+use cgg_core::query_preset::{self, PUBLIC_FROM, PUBLIC_WHERE, STAR_COLUMNS, STAR_TABLE_SQL, TABLE_SQL};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sqlx::Row;
@@ -20,9 +20,9 @@ const LIST_DEFAULT: i64 = 24;
 const LIST_MAX: i64 = 100;
 const BOT_ROWS: [u64; 4] = [3, 5, 10, 25];
 const DEFAULT_BOT_ROWS: u64 = 5;
-const SEARCH_KEYS: [&str; 21] = [
-    "m", "by", "split", "t", "u", "xu", "from", "to", "n", "pat", "arg", "sort", "lim", "rs", "v", "stack", "pct",
-    "cum", "log", "swap", "title",
+const SEARCH_KEYS: [&str; 23] = [
+    "m", "by", "split", "t", "xt", "u", "xu", "ban", "from", "to", "n", "pat", "arg", "sort", "lim", "rs", "v",
+    "stack", "pct", "cum", "log", "swap", "title",
 ];
 
 static TABLE: OnceCell<()> = OnceCell::const_new();
@@ -32,11 +32,15 @@ pub fn routes() -> Router<AppState> {
         .route("/query/presets", get(list).post(create))
         .route("/query/presets/{id}", get(one).post(update).delete(remove))
         .route("/query/presets/{id}/hide", axum::routing::post(hide))
+        .route("/query/presets/{id}/star", axum::routing::post(star))
 }
 
 async fn ensure_table(state: &AppState) -> ApiResult<()> {
     TABLE
-        .get_or_try_init(|| async { sqlx::query(TABLE_SQL).execute(&state.pool).await.map(|_| ()) })
+        .get_or_try_init(|| async {
+            sqlx::query(TABLE_SQL).execute(&state.pool).await?;
+            sqlx::query(STAR_TABLE_SQL).execute(&state.pool).await.map(|_| ())
+        })
         .await?;
     Ok(())
 }
@@ -96,6 +100,8 @@ fn preset_json(row: &sqlx::mysql::MySqlRow, owner: Option<&Value>) -> Value {
         "search": row.try_get::<String, _>("search").unwrap_or_default(),
         "bot": bot,
         "uses": row.try_get::<i32, _>("uses").unwrap_or_default(),
+        "stars": row.try_get::<i64, _>("stars").unwrap_or_default(),
+        "starred": row.try_get::<i64, _>("starred").unwrap_or_default() != 0,
         "createdAt": row.try_get::<i64, _>("createdAt").unwrap_or_default(),
         "updatedAt": row.try_get::<i64, _>("updatedAt").unwrap_or_default(),
         "ownerUuid": row.try_get::<String, _>("ownerUuid").unwrap_or_default(),
@@ -128,12 +134,15 @@ pub fn restricted(counter: Option<&Value>) -> bool {
     counter.is_none_or(|c| db::has_role(c, "banned") || db::has_role(c, "muted"))
 }
 
-async fn fetch(state: &AppState, id: i64) -> ApiResult<Option<sqlx::mysql::MySqlRow>> {
+async fn fetch(state: &AppState, id: i64, viewer_uuid: &str) -> ApiResult<Option<sqlx::mysql::MySqlRow>> {
     ensure_table(state).await?;
-    Ok(sqlx::query("SELECT * FROM query_preset WHERE id = ? AND deleted = 0")
-        .bind(id)
-        .fetch_optional(&state.pool)
-        .await?)
+    Ok(sqlx::query(&format!(
+        "SELECT p.*, {STAR_COLUMNS} FROM query_preset p WHERE p.id = ? AND p.deleted = 0"
+    ))
+    .bind(viewer_uuid)
+    .bind(id)
+    .fetch_optional(&state.pool)
+    .await?)
 }
 
 #[derive(Deserialize)]
@@ -141,35 +150,66 @@ struct ListParams {
     owner: Option<String>,
     sort: Option<String>,
     limit: Option<i64>,
+    q: Option<String>,
+    mine: Option<bool>,
 }
 
-async fn list(State(state): State<AppState>, UrlQuery(p): UrlQuery<ListParams>) -> ApiResult<Reply> {
+const TERM_MAX: usize = 80;
+
+fn like_pattern(term: &str) -> String {
+    let escaped: String = term
+        .chars()
+        .take(TERM_MAX)
+        .flat_map(|c| match c {
+            '%' | '_' | '\\' => vec!['\\', c],
+            _ => vec![c],
+        })
+        .collect();
+    format!("%{escaped}%")
+}
+
+async fn list(
+    State(state): State<AppState>,
+    MaybeUser(user): MaybeUser,
+    UrlQuery(p): UrlQuery<ListParams>,
+) -> ApiResult<Reply> {
     ensure_table(&state).await?;
     let limit = p.limit.unwrap_or(LIST_DEFAULT).clamp(1, LIST_MAX);
     let order = if p.sort.as_deref() == Some("new") {
         "p.id DESC"
     } else {
-        "p.uses DESC, p.id DESC"
+        "stars DESC, p.id DESC"
     };
-    let rows = match p.owner.as_deref().filter(|o| crate::search::is_uuid(o)) {
-        Some(owner) => {
-            sqlx::query(&format!(
-                "SELECT p.* FROM {PUBLIC_FROM} WHERE {PUBLIC_WHERE} AND p.ownerUuid = ? ORDER BY {order} LIMIT ?"
-            ))
-            .bind(owner)
-            .bind(limit)
-            .fetch_all(&state.pool)
-            .await?
-        }
-        None => {
-            sqlx::query(&format!(
-                "SELECT p.* FROM {PUBLIC_FROM} WHERE {PUBLIC_WHERE} ORDER BY {order} LIMIT ?"
-            ))
-            .bind(limit)
-            .fetch_all(&state.pool)
-            .await?
-        }
-    };
+    let me = user.as_ref().map(|u| u.uuid.clone()).unwrap_or_default();
+    let mine = p.mine == Some(true) && !me.is_empty();
+    let owner = p.owner.as_deref().filter(|o| crate::search::is_uuid(o));
+    let term = p.q.as_deref().map(str::trim).filter(|t| !t.is_empty());
+    let mut conds = String::new();
+    if owner.is_some() {
+        conds.push_str(" AND p.ownerUuid = ?");
+    }
+    if mine {
+        conds.push_str(
+            " AND (p.ownerUuid = ? OR EXISTS(SELECT 1 FROM query_preset_star y WHERE y.presetId = p.id AND y.counterUuid = ?))",
+        );
+    }
+    if term.is_some() {
+        conds.push_str(" AND (p.title LIKE ? OR c.name LIKE ? OR c.username LIKE ?)");
+    }
+    let sql =
+        format!("SELECT p.*, {STAR_COLUMNS} FROM {PUBLIC_FROM} WHERE {PUBLIC_WHERE}{conds} ORDER BY {order} LIMIT ?");
+    let mut query = sqlx::query(&sql).bind(me.clone());
+    if let Some(o) = owner {
+        query = query.bind(o);
+    }
+    if mine {
+        query = query.bind(me.clone()).bind(me.clone());
+    }
+    if let Some(t) = term {
+        let pattern = like_pattern(t);
+        query = query.bind(pattern.clone()).bind(pattern.clone()).bind(pattern);
+    }
+    let rows = query.bind(limit).fetch_all(&state.pool).await?;
     Ok(reply(json!({ "presets": with_owners(&state, &rows).await? })))
 }
 
@@ -188,7 +228,7 @@ async fn render(state: &AppState, row: sqlx::mysql::MySqlRow) -> ApiResult<Reply
 }
 
 async fn one(State(state): State<AppState>, MaybeUser(user): MaybeUser, Path(id): Path<i64>) -> ApiResult<Reply> {
-    let row = fetch(&state, id)
+    let row = fetch(&state, id, user.as_ref().map_or("", |u| u.uuid.as_str()))
         .await?
         .ok_or_else(|| ApiError::not_found("No such query."))?;
     let owner: String = row.try_get("ownerUuid").unwrap_or_default();
@@ -200,8 +240,8 @@ async fn one(State(state): State<AppState>, MaybeUser(user): MaybeUser, Path(id)
     render(&state, row).await
 }
 
-async fn saved(state: &AppState, id: i64) -> ApiResult<Reply> {
-    let row = fetch(state, id)
+async fn saved(state: &AppState, id: i64, viewer_uuid: &str) -> ApiResult<Reply> {
+    let row = fetch(state, id, viewer_uuid)
         .await?
         .ok_or_else(|| ApiError::not_found("No such query."))?;
     render(state, row).await
@@ -257,19 +297,32 @@ async fn create(State(state): State<AppState>, Authed(user): Authed, body: JsonB
     .bind(now)
     .execute(&state.pool)
     .await?;
-    saved(&state, done.last_insert_id() as i64).await
+    saved(&state, done.last_insert_id() as i64, &user.uuid).await
 }
 
-async fn editable(state: &AppState, user: &SessionUser, id: i64) -> ApiResult<()> {
-    let row = fetch(state, id)
+async fn ownership(state: &AppState, user: &SessionUser, id: i64) -> ApiResult<(bool, bool)> {
+    let row = fetch(state, id, &user.uuid)
         .await?
         .ok_or_else(|| ApiError::not_found("No such query."))?;
     let owner: String = row.try_get("ownerUuid").unwrap_or_default();
     let counter = viewer(state, Some(user)).await?;
-    if is_staff(counter.as_ref()) || (owner == user.uuid && !restricted(counter.as_ref())) {
-        Ok(())
-    } else {
-        Err(ApiError::forbidden("Only the owner can change this query."))
+    Ok((
+        owner == user.uuid && !restricted(counter.as_ref()),
+        is_staff(counter.as_ref()),
+    ))
+}
+
+async fn editable(state: &AppState, user: &SessionUser, id: i64) -> ApiResult<()> {
+    match ownership(state, user, id).await? {
+        (true, _) => Ok(()),
+        _ => Err(ApiError::forbidden("Only the owner can change this query.")),
+    }
+}
+
+async fn removable(state: &AppState, user: &SessionUser, id: i64) -> ApiResult<()> {
+    match ownership(state, user, id).await? {
+        (true, _) | (_, true) => Ok(()),
+        _ => Err(ApiError::forbidden("Only the owner can delete this query.")),
     }
 }
 
@@ -290,7 +343,38 @@ async fn update(
         .bind(id)
         .execute(&state.pool)
         .await?;
-    saved(&state, id).await
+    saved(&state, id, &user.uuid).await
+}
+
+async fn star(
+    State(state): State<AppState>,
+    Authed(user): Authed,
+    Path(id): Path<i64>,
+    body: JsonBody,
+) -> ApiResult<Reply> {
+    may_save(&state, &user).await?;
+    let row = fetch(&state, id, &user.uuid)
+        .await?
+        .ok_or_else(|| ApiError::not_found("No such query."))?;
+    let owner: String = row.try_get("ownerUuid").unwrap_or_default();
+    if owner != user.uuid && !publicly_visible(&state, id).await? {
+        return Err(ApiError::not_found("No such query."));
+    }
+    if body.get("starred").as_bool().unwrap_or(true) {
+        sqlx::query("INSERT IGNORE INTO query_preset_star (presetId, counterUuid, createdAt) VALUES (?, ?, ?)")
+            .bind(id)
+            .bind(&user.uuid)
+            .bind(now_ms())
+            .execute(&state.pool)
+            .await?;
+    } else {
+        sqlx::query("DELETE FROM query_preset_star WHERE presetId = ? AND counterUuid = ?")
+            .bind(id)
+            .bind(&user.uuid)
+            .execute(&state.pool)
+            .await?;
+    }
+    saved(&state, id, &user.uuid).await
 }
 
 async fn hide(
@@ -302,7 +386,7 @@ async fn hide(
     if !is_staff(viewer(&state, Some(&user)).await?.as_ref()) {
         return Err(ApiError::forbidden("Only moderators can hide queries."));
     }
-    fetch(&state, id)
+    fetch(&state, id, &user.uuid)
         .await?
         .ok_or_else(|| ApiError::not_found("No such query."))?;
     let hidden = body.get("hidden").as_bool().unwrap_or(true);
@@ -312,11 +396,11 @@ async fn hide(
         .bind(id)
         .execute(&state.pool)
         .await?;
-    saved(&state, id).await
+    saved(&state, id, &user.uuid).await
 }
 
 async fn remove(State(state): State<AppState>, Authed(user): Authed, Path(id): Path<i64>) -> ApiResult<Reply> {
-    editable(&state, &user, id).await?;
+    removable(&state, &user, id).await?;
     sqlx::query("UPDATE query_preset SET deleted = 1, updatedAt = ? WHERE id = ?")
         .bind(now_ms())
         .bind(id)
@@ -328,6 +412,12 @@ async fn remove(State(state): State<AppState>, Authed(user): Authed, Path(id): P
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn search_terms_match_literally() {
+        assert_eq!(like_pattern("top"), "%top%");
+        assert_eq!(like_pattern("50%_off"), "%50\\%\\_off%");
+    }
 
     #[test]
     fn search_keeps_only_query_keys() {

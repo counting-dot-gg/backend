@@ -5,6 +5,7 @@ pub mod counter;
 pub mod emote;
 pub mod features;
 pub mod feedback;
+pub mod games;
 pub mod metrics;
 pub mod personal_stats;
 pub mod query_presets;
@@ -12,6 +13,7 @@ pub mod rank;
 pub mod regional;
 pub mod server;
 pub mod sitegoals;
+pub mod speed_board;
 pub mod speed_stats;
 pub mod stats_query;
 pub mod thread;
@@ -77,10 +79,12 @@ fn api() -> Router<AppState> {
         .merge(auth::routes())
         .merge(metrics::routes())
         .merge(bingo::routes())
+        .merge(games::routes())
         .merge(rank::routes())
         .merge(counter::routes())
         .merge(thread::routes())
         .merge(stats_query::routes())
+        .merge(speed_board::routes())
         .merge(query_presets::routes())
         .merge(personal_stats::routes())
         .merge(speed_stats::routes())

@@ -14,7 +14,7 @@ use axum::Router;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::routing::{get, post};
-use chrono::{Duration as ChronoDuration, NaiveDate, TimeZone};
+use chrono::{Duration as ChronoDuration, NaiveDate, NaiveTime, TimeZone, Utc};
 use chrono_tz::America::New_York;
 use serde_json::{Map, Value, json};
 use std::collections::{HashMap, HashSet};
@@ -840,6 +840,17 @@ async fn thread_stats_details(
     )
     .await;
     let records = details_for_range(&stats, &kind, date.as_deref(), start.as_deref(), end.as_deref());
+    speed_reply(&state, &name, &kind, sort, &body, records).await
+}
+
+pub(crate) async fn speed_reply(
+    state: &AppState,
+    name: &str,
+    kind: &str,
+    sort: &str,
+    body: &JsonBody,
+    records: Vec<Value>,
+) -> ApiResult<Reply> {
     let offset = {
         let n = js_number(body.get("offset"));
         if n.is_nan() { 0.0 } else { n.max(0.0) }
@@ -878,7 +889,7 @@ async fn thread_stats_details(
         .as_f64()
         .filter(|f| f.is_finite())
         .map(|f| f.clamp(0.0, 100.0) / 100.0);
-    let excluded = crate::routes::stats_query::banned(&state).await?;
+    let excluded = crate::routes::stats_query::banned(state).await?;
     let dist = distribution(base, custom, &excluded);
     let dist_real = distribution(&real, custom, &excluded);
     let dist_fake = distribution(&fake, custom, &excluded);
@@ -918,7 +929,7 @@ async fn thread_stats_details(
             need.push(&h["obj"]);
         }
     }
-    let posts = resolve_posts(&state, &name, &count_numbers(&need)).await?;
+    let posts = resolve_posts(state, name, &count_numbers(&need)).await?;
     let paged: Vec<Value> = paged.iter().map(|r| rehydrate(r, &posts)).collect();
     let hall_fix = |rows: &[Value]| -> Vec<Value> {
         rows.iter()
@@ -951,7 +962,7 @@ async fn thread_stats_details(
     let counters = if uuids.is_empty() {
         Vec::new()
     } else {
-        db::find_counters(&state, &uuids).await?
+        db::find_counters(state, &uuids).await?
     };
     Ok(reply(json!({
         "records": paged, "counters": counters, "offset": offset, "limit": limit, "total": composed.len(), "hasMore": has_more,
@@ -1107,17 +1118,29 @@ pub fn rob_window(start: Option<&str>, end: Option<&str>) -> Option<(Option<i64>
     ))
 }
 
+const ROBS_HIDDEN_DAYS: i64 = 2;
+
+pub fn robs_visible_before_ms() -> i64 {
+    let first_hidden = Utc::now().with_timezone(&New_York).date_naive() - ChronoDuration::days(ROBS_HIDDEN_DAYS);
+    New_York
+        .from_local_datetime(&first_hidden.and_time(NaiveTime::MIN))
+        .earliest()
+        .map_or(0, |d| d.timestamp_millis())
+}
+
 async fn all_robs(state: &AppState) -> ApiResult<Vec<(i64, String, f64, f64, String)>> {
     let rows: Vec<(i32, String, Option<String>, Option<i64>, Option<String>)> =
         sqlx::query_as("SELECT id, counterUUID, postUUID, moneyRobbed, timestamp FROM rob ORDER BY id ASC")
             .fetch_all(&state.pool)
             .await?;
+    let before = robs_visible_before_ms() as f64;
     Ok(rows
         .into_iter()
         .map(|(id, c, p, m, t)| {
             let ts = t.as_deref().map(js_to_number).filter(|x| !x.is_nan()).unwrap_or(0.0);
             (i64::from(id), c, m.unwrap_or(0) as f64, ts, p.unwrap_or_default())
         })
+        .filter(|r| r.3 < before)
         .collect())
 }
 
@@ -1303,47 +1326,10 @@ async fn mark_split_fake(State(state): State<AppState>, Authed(user): Authed, bo
     let (sn, en) = (js_number(&s["validCountNumber"]), js_number(&e["validCountNumber"]));
     if perm == "own" {
         if is_fake {
-            let day = js_to_number(&js_string(&e["timestamp"]));
-            let key = chrono::DateTime::from_timestamp_millis(day as i64)
-                .map(|t| t.with_timezone(&New_York).format("%Y-%m-%d").to_string())
-                .unwrap_or_default();
-            let find = |v: &Value| -> Option<Value> {
-                v.as_array()?
-                    .iter()
-                    .find(|r| js_number(&r["startCountNumber"]) == sn && js_number(&r["endCountNumber"]) == en)
-                    .cloned()
-            };
-            let day_stats = store::load_thread_stats(
-                &state,
-                thread,
-                ThreadStatsOpts {
-                    date: Some(&key),
-                    full: true,
-                    include_rollup: false,
-                    ..Default::default()
-                },
-            )
-            .await;
-            let mut rec = day_stats.get(&key).and_then(|d| find(&d["splitSpeed"]));
-            if rec.is_none() {
-                let all = store::load_thread_stats(
-                    &state,
-                    thread,
-                    ThreadStatsOpts {
-                        full: true,
-                        ..Default::default()
-                    },
-                )
-                .await;
-                rec = all.get("all").and_then(|d| find(&d["splitSpeed"]));
-            }
-            let Some(rec) = rec else {
-                return Err(bare(StatusCode::NOT_FOUND));
-            };
-            if !rec["qualifiedCounters"]
-                .as_array()
-                .is_some_and(|q| q.iter().any(|u| *u == c["uuid"]))
-            {
+            let qualified = crate::routes::speed_board::split_qualified(&state, thread, sn as i64, en as i64)
+                .await?
+                .ok_or_else(|| bare(StatusCode::NOT_FOUND))?;
+            if !qualified.iter().any(|u| Some(u.as_str()) == c["uuid"].as_str()) {
                 return Err(bare(StatusCode::FORBIDDEN));
             }
         } else {
@@ -1486,7 +1472,8 @@ async fn load_newer(State(state): State<AppState>, q: Query) -> ApiResult<Reply>
 }
 
 async fn robs(State(state): State<AppState>) -> ApiResult<Reply> {
-    let rows = sqlx::query("SELECT * FROM rob ORDER BY id DESC")
+    let rows = sqlx::query("SELECT * FROM rob WHERE CAST(timestamp AS UNSIGNED) < ? ORDER BY id DESC")
+        .bind(robs_visible_before_ms())
         .fetch_all(&state.pool)
         .await?;
     Ok(reply(entity::ROB.rows(&rows)))
@@ -2149,12 +2136,24 @@ pub(crate) struct VisibleThread {
     pub(crate) title: String,
     pub(crate) color: String,
     pub(crate) split: Option<SplitShape>,
+    pub(crate) milestone: Option<crate::query::Milestone>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct SplitShape {
     pub(crate) size: i64,
     pub(crate) offset: i64,
+}
+
+fn milestone(t: &Value) -> Option<crate::query::Milestone> {
+    let split = t["countsPerSplit"].as_i64().filter(|n| *n > 0)?;
+    let per_get = t["splitsPerGet"].as_i64().filter(|n| *n > 0)?;
+    Some(crate::query::Milestone {
+        thread: t["id"].as_i64()?,
+        get_size: split * per_get,
+        offset: t["splitOffset"].as_i64().unwrap_or(0),
+        reset: t["resetOnMistakes"] == json!(true),
+    })
 }
 
 fn split_shape(t: &Value) -> Option<SplitShape> {
@@ -2181,6 +2180,7 @@ pub(crate) async fn visible_threads(state: &AppState, viewer: Option<&Value>) ->
                 title: js_string(&t["title"]),
                 color: js_string(&t["color1"]),
                 split: split_shape(&t),
+                milestone: milestone(&t),
             })
         })
         .collect())
@@ -2355,4 +2355,18 @@ async fn toggle_lock(State(state): State<AppState>, Authed(user): Authed, body: 
 
 async fn toggle_silent_lock(State(state): State<AppState>, Authed(user): Authed, body: JsonBody) -> ApiResult<Reply> {
     lock(&state, &user, &js_string(body.get("thread_uuid")), true).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn robs_stay_hidden_for_today_and_two_days_before() {
+        let now = Utc::now().timestamp_millis();
+        let day = 86_400_000;
+        let cutoff = robs_visible_before_ms();
+        assert!(cutoff <= now - 2 * day);
+        assert!(cutoff > now - 3 * day - 3_600_000);
+    }
 }

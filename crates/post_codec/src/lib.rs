@@ -1,4 +1,5 @@
 pub mod derive;
+pub mod milestone;
 #[cfg(feature = "mysql")]
 pub mod mysql;
 pub mod plain;

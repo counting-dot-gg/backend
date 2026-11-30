@@ -86,7 +86,7 @@ pub async fn load_threads(pool: &MySqlPool) -> Result<Vec<ThreadMeta>> {
 
 const COUNTER_COLS: &str = "id, uuid, discordId, name, username, color, CAST(roles AS CHAR) AS roles, avatar, \
     cardStyle, cardBorderStyle, CAST(pronouns AS CHAR) AS pronouns, title, CAST(xp AS CHAR) AS xp, \
-    CAST(xp2 AS CHAR) AS xp2, rainbow, lastRob, emoji";
+    CAST(xp2 AS CHAR) AS xp2, rainbow, emoji";
 
 fn counter_from_row(r: &MySqlRow) -> Counter {
     let s = |c: &str| r.try_get::<Option<String>, _>(c).ok().flatten();
@@ -107,7 +107,6 @@ fn counter_from_row(r: &MySqlRow) -> Counter {
         "xp": s("xp"),
         "xp2": s("xp2"),
         "rainbow": r.try_get::<Option<i32>, _>("rainbow").ok().flatten(),
-        "lastRob": s("lastRob"),
         "emoji": s("emoji"),
     }) else {
         unreachable!()

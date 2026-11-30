@@ -144,6 +144,26 @@ pub fn compute_split_speed(
     boundary_posts: &HashMap<(String, i64), Post>,
     last_mistake_post: Option<&Post>,
 ) -> Vec<SplitSpeedEntry> {
+    let mut records = split_speed_records(
+        all_thread_posts,
+        lookback,
+        splits,
+        thread,
+        boundary_posts,
+        last_mistake_post,
+    );
+    prune_split_records(&mut records, SPLITS_KEPT_PER_COUNTER);
+    records
+}
+
+pub fn split_speed_records(
+    all_thread_posts: &[Post],
+    lookback: &[Post],
+    splits: &[Post],
+    thread: &Thread,
+    boundary_posts: &HashMap<(String, i64), Post>,
+    last_mistake_post: Option<&Post>,
+) -> Vec<SplitSpeedEntry> {
     let mut split_speed: Vec<SplitSpeedEntry> = Vec::new();
     let mut clipped = 0usize;
 
@@ -227,7 +247,6 @@ pub fn compute_split_speed(
         }
     }
 
-    prune_split_records(&mut split_speed, SPLITS_KEPT_PER_COUNTER);
     if clipped > 0 {
         tracing::debug!(
             thread = thread.name,

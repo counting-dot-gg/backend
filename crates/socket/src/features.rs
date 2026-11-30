@@ -206,18 +206,8 @@ pub async fn rob(app: &App, s: &SocketRef) {
             .await
             .ok()
             .flatten();
-    if let Some(ts) = recent {
-        if counting::js::parse_float(&ts) >= midnight as f64 {
-            return;
-        }
-        let last_rob = counter
-            .fields
-            .get("lastRob")
-            .and_then(|v| v.as_str())
-            .map(counting::js::parse_float);
-        if last_rob.is_some_and(|l| l >= midnight as f64) {
-            return;
-        }
+    if recent.is_some_and(|ts| counting::js::parse_float(&ts) >= midnight as f64) {
+        return;
     }
     let Some(bank) = app.daily.lock().bank else { return };
     let Some(main) = app.thread("main") else { return };
@@ -237,7 +227,7 @@ pub async fn rob(app: &App, s: &SocketRef) {
         },
     };
     let rob_time = now.to_string();
-    let id = match sqlx::query("INSERT INTO rob (counterUUID, postUUID, moneyRobbed, timestamp) VALUES (?, ?, ?, ?)")
+    if let Err(e) = sqlx::query("INSERT INTO rob (counterUUID, postUUID, moneyRobbed, timestamp) VALUES (?, ?, ?, ?)")
         .bind(&counter.uuid)
         .bind(&newest)
         .bind(bank)
@@ -245,40 +235,17 @@ pub async fn rob(app: &App, s: &SocketRef) {
         .execute(&app.pool)
         .await
     {
-        Ok(r) => r.last_insert_id(),
-        Err(e) => {
-            tracing::warn!("rob insert failed: {e}");
-            return;
-        }
-    };
-    app.add_money(&counter.uuid, bank).await;
-    let saved = json!({
-        "counterUUID": counter.uuid, "postUUID": newest, "moneyRobbed": bank, "timestamp": rob_time, "id": id,
-    });
-    let main_uuid = main.meta.read().uuid.clone();
-    let robs = {
-        let mut d = app.daily.lock();
-        d.bank = Some(0);
-        if d.threads.contains_key(&main_uuid) {
-            d.robs.push(saved);
-            d.rob_counters.push(counter.clone());
-            Some(d.robs_json())
-        } else {
-            None
-        }
-    };
-    if let Some(r) = robs {
-        app.to(format!("thread_{main_uuid}"), "dailyRobs", &r).await;
+        tracing::warn!("rob insert failed: {e}");
+        return;
     }
+    app.add_money(&counter.uuid, bank).await;
+    app.daily.lock().bank = Some(0);
     let _ = sqlx::query("UPDATE counters SET lastRob = ? WHERE uuid = ?")
         .bind(&rob_time)
         .bind(&counter.uuid)
         .execute(&app.pool)
         .await;
-    let updated = app.put_counter(counter.with("lastRob", json!(rob_time)));
-    s.emit("setCounter", &updated.json).ok();
     s.emit("rob_result", &json!({ "amount": bank })).ok();
-    app.to_all("bank", &0).await;
 }
 
 fn categories_valid(update: &Value) -> bool {
@@ -467,6 +434,39 @@ pub async fn lrwoed_score(app: &Arc<App>, s: &SocketRef, data: &Value) {
     );
     crate::bingo::on_lrwoed(app, &counter, score).await;
     crate::rank::on_lrwoed(app, &counter, score).await;
+    if let Err(e) = record_lrwoed(app, &counter.uuid, score, data).await {
+        tracing::warn!("lrwoed result: {e:#}");
+    }
+}
+
+static LRWOED_TABLE: tokio::sync::OnceCell<()> = tokio::sync::OnceCell::const_new();
+
+async fn record_lrwoed(app: &App, uuid: &str, score: f64, data: &Value) -> anyhow::Result<()> {
+    use cgg_core::games::{LRWOED_TABLE_SQL, MAX_GUESSES};
+    let max_guesses = data["props"]["maxGuesses"]
+        .as_i64()
+        .filter(|m| (1..=MAX_GUESSES).contains(m))
+        .unwrap_or(6);
+    let guesses = score.round() as i64;
+    if !(0..=max_guesses).contains(&guesses) {
+        return Ok(());
+    }
+    let day = data["day"].as_i64().filter(|d| (0..100_000).contains(d));
+    LRWOED_TABLE
+        .get_or_try_init(|| async { sqlx::query(LRWOED_TABLE_SQL).execute(&app.pool).await.map(|_| ()) })
+        .await?;
+    sqlx::query(
+        "INSERT INTO lrwoed_result (counterUuid, day, guesses, maxGuesses, won, createdAt) VALUES (?, ?, ?, ?, ?, ?)",
+    )
+    .bind(uuid)
+    .bind(day)
+    .bind(if guesses > 0 { guesses } else { max_guesses })
+    .bind(max_guesses)
+    .bind(i8::from(guesses > 0))
+    .bind(now_ms())
+    .execute(&app.pool)
+    .await?;
+    Ok(())
 }
 
 fn spread(v: &Value) -> Option<String> {

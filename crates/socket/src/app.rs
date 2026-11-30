@@ -5,7 +5,7 @@ use crate::db;
 use crate::ids;
 use crate::metrics::Metrics;
 use crate::misc::Misc;
-use crate::model::{Counter, CounterRef, ThreadMeta};
+use crate::model::{CounterRef, ThreadMeta};
 use crate::thread::ThreadHandle;
 use cgg_web::nest;
 use dashmap::DashMap;
@@ -154,12 +154,6 @@ impl App {
             .filter(|u| seen.insert((*u).clone()))
             .filter_map(|u| self.counters.get(u).map(|c| c.clone()))
             .collect()
-    }
-
-    pub fn put_counter(&self, c: Counter) -> CounterRef {
-        let c = Arc::new(c);
-        self.counters.insert(c.uuid.clone(), c.clone());
-        c
     }
 
     pub fn thread(&self, name: &str) -> Option<Arc<ThreadHandle>> {

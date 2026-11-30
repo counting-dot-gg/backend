@@ -57,6 +57,16 @@ const PARTNER_DAY_TABLE: &str = "CREATE TABLE IF NOT EXISTS partner_day (day Dat
 const COUNT_HOUR_TABLE: &str = "CREATE TABLE IF NOT EXISTS count_hour (hour DateTime('America/New_York'),     threadId UInt16, authorId UInt32, authorUUID LowCardinality(String), posts UInt32, counts UInt32, mistakes UInt32,     comments UInt32, v UInt64) ENGINE = ReplacingMergeTree(v) ORDER BY (hour, threadId, authorId)";
 const COUNT_MINUTE_TABLE: &str = "CREATE TABLE IF NOT EXISTS count_minute (minute UInt32, threadId UInt16,      authorUUID LowCardinality(String), counts UInt32, v UInt64) ENGINE = ReplacingMergeTree(v)      ORDER BY (authorUUID, minute, threadId)";
 
+const MILESTONE_HOUR_TABLE: &str = "CREATE TABLE IF NOT EXISTS milestone_hour (hour DateTime('America/New_York'),      threadId UInt16, authorId UInt32, authorUUID LowCardinality(String), gets UInt32, assists UInt32,      palindromes UInt32, repdigits UInt32, seconds UInt32, odds UInt32, evens UInt32, bestSecond UInt32,      bestSecondAt UInt32, bestMinute UInt32, bestMinuteAt UInt32, v UInt64) ENGINE = ReplacingMergeTree(v)      ORDER BY (hour, threadId, authorId)";
+const MILESTONE_HOUR_COLUMNS: [&str; 6] = [
+    "ALTER TABLE milestone_hour ADD COLUMN IF NOT EXISTS odds UInt32 AFTER seconds",
+    "ALTER TABLE milestone_hour ADD COLUMN IF NOT EXISTS evens UInt32 AFTER odds",
+    "ALTER TABLE milestone_hour ADD COLUMN IF NOT EXISTS bestSecond UInt32 AFTER evens",
+    "ALTER TABLE milestone_hour ADD COLUMN IF NOT EXISTS bestSecondAt UInt32 AFTER bestSecond",
+    "ALTER TABLE milestone_hour ADD COLUMN IF NOT EXISTS bestMinute UInt32 AFTER bestSecondAt",
+    "ALTER TABLE milestone_hour ADD COLUMN IF NOT EXISTS bestMinuteAt UInt32 AFTER bestMinute",
+];
+
 const SPLIT_AUTHOR_TABLE: &str = "CREATE TABLE IF NOT EXISTS split_author (threadId UInt16, size UInt32,     splitOffset Int64, split UInt32, authorUUID LowCardinality(String), counts UInt32,     lastUs UInt64 CODEC(Delta, ZSTD(3)), v UInt64) ENGINE = ReplacingMergeTree(v)     ORDER BY (threadId, size, splitOffset, split, authorUUID)";
 
 const PARTNER_REFRESH_EVERY: Duration = Duration::from_secs(300);
@@ -261,11 +271,18 @@ impl Client {
         Ok(body)
     }
 
-    async fn exec(&self, sql: &str, params: &[(&str, &str)]) -> Result<String> {
+    pub(crate) fn new(cfg: ClickhouseConfig) -> Client {
+        Client {
+            http: reqwest::Client::new(),
+            cfg,
+        }
+    }
+
+    pub(crate) async fn exec(&self, sql: &str, params: &[(&str, &str)]) -> Result<String> {
         Self::send(self.request(params).body(sql.to_owned())).await
     }
 
-    async fn insert(&self, sql: &str, token: &str, data: String) -> Result<()> {
+    pub(crate) async fn insert(&self, sql: &str, token: &str, data: String) -> Result<()> {
         let params = [("query", sql), ("insert_deduplication_token", token)];
         Self::send(self.request(&params).body(data)).await.map(|_| ())
     }
@@ -353,13 +370,13 @@ fn timestamp_from(ts_us: u64, ts_raw: Option<String>, flags: u32) -> String {
     }
 }
 
-fn tsv_rows(body: &str) -> impl Iterator<Item = Vec<Option<String>>> + '_ {
+pub(crate) fn tsv_rows(body: &str) -> impl Iterator<Item = Vec<Option<String>>> + '_ {
     body.lines()
         .filter(|l| !l.is_empty())
         .map(|l| l.split('\t').map(tsv::unescape).collect())
 }
 
-fn num<T: std::str::FromStr + Default>(cols: &[Option<String>], i: usize) -> T {
+pub(crate) fn num<T: std::str::FromStr + Default>(cols: &[Option<String>], i: usize) -> T {
     cols.get(i)
         .and_then(|c| c.as_deref())
         .and_then(|s| s.parse().ok())
@@ -1096,6 +1113,50 @@ pub fn split_shapes(threads: &[stats::models::Thread]) -> Vec<SplitShape> {
         .collect()
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MilestoneShape {
+    pub thread: u16,
+    pub get_size: i64,
+    pub offset: i64,
+    pub reset: bool,
+}
+
+pub fn milestone_shapes(threads: &[stats::models::Thread]) -> Vec<MilestoneShape> {
+    threads
+        .iter()
+        .filter_map(|t| {
+            Some(MilestoneShape {
+                thread: u16::try_from(t.id).ok()?,
+                get_size: i64::from(t.counts_per_split.max(0)) * i64::from(t.splits_per_get.max(0)),
+                offset: i64::from(t.split_offset),
+                reset: t.reset_on_mistakes,
+            })
+        })
+        .collect()
+}
+
+pub fn milestone_refresh_sql(shape: &MilestoneShape) -> String {
+    use post_codec::milestone::{PALINDROME, REPDIGIT, displayed_number, lands_on_get, milestone_number, valid_count};
+    let n = milestone_number(shape.reset);
+    let shown = displayed_number();
+    let valid = valid_count();
+    format!(
+        "INSERT INTO milestone_hour (hour, threadId, authorId, authorUUID, gets, assists, palindromes, repdigits, seconds,          odds, evens, bestSecond, bestSecondAt, bestMinute, bestMinuteAt, v)          SELECT toStartOfHour(toDateTime(mi * 60, 'America/New_York')) AS h, threadId, authorId, any(uuid), sum(g), sum(a),          sum(p), sum(r), sum(secs), sum(o), sum(e), max(bs), toUInt32(argMax(bsAt, (bs, bsAt))), max(mc),          toUInt32(argMax(mi * 60, (mc, mi))), toUnixTimestamp64Milli(now64())          FROM (SELECT intDiv(sec, 60) AS mi, threadId, authorId, any(uuid) AS uuid, sum(g) AS g, sum(a) AS a, sum(p) AS p,          sum(r) AS r, toUInt32(count()) AS secs, sum(o) AS o, sum(e) AS e, max(c) AS bs, argMax(sec, (c, sec)) AS bsAt,          sum(c) AS mc FROM (SELECT intDiv(tsUs, 1000000) AS sec, threadId, authorId, any(authorUUID) AS uuid,            toUInt32(countIf({valid} AND {})) AS g, toUInt32(countIf({valid} AND {})) AS a,            toUInt32(countIf({valid} AND {PALINDROME})) AS p, toUInt32(countIf({valid} AND {REPDIGIT})) AS r,            toUInt32(countIf({valid} AND {shown} % 2 = 1)) AS o, toUInt32(countIf({valid} AND {shown} % 2 != 1)) AS e,            toUInt32(countIf({valid})) AS c            FROM post WHERE threadId = {} AND bitAnd(flags, {}) = 0 AND tsUs >= {{from:UInt64}} GROUP BY sec, threadId, authorId)          GROUP BY mi, threadId, authorId) GROUP BY h, threadId, authorId",
+        lands_on_get(&n, 0, shape.get_size, shape.offset),
+        lands_on_get(&n, 1, shape.get_size, shape.offset),
+        shape.thread,
+        Flag::Deleted.bit(),
+    )
+}
+
+async fn refresh_milestones(c: &Client, shapes: &[MilestoneShape], from_us: u64) -> Result<()> {
+    let from = from_us.to_string();
+    for shape in shapes {
+        c.exec(&milestone_refresh_sql(shape), &[("param_from", &from)]).await?;
+    }
+    Ok(())
+}
+
 pub fn split_refresh_sql() -> String {
     format!(
         "INSERT INTO split_author (threadId, size, splitOffset, split, authorUUID, counts, lastUs, v)          SELECT {{t:UInt16}}, {{size:UInt32}}, {{off:Int64}}, s, a, c, last, toUnixTimestamp64Milli(now64()) FROM (            SELECT s, a, c, last, sum(c) OVER (PARTITION BY s) AS total, max(last) OVER (PARTITION BY s) AS ended FROM (              SELECT toUInt32(intDiv(validCountNumber - {{off:Int64}} - 1, {{size:UInt32}})) AS s, authorUUID AS a,                count() AS c, max(tsUs) AS last              FROM post WHERE threadId = {{t:UInt16}} AND {} AND validCountNumber > {{off:Int64}} AND tsUs >= {{lead:UInt64}}              GROUP BY s, a))          WHERE total = {{size:UInt32}} AND ended >= {{from:UInt64}}",
@@ -1136,17 +1197,26 @@ async fn create_rollups(c: &Client) -> Result<()> {
     c.exec(PARTNER_DAY_TABLE, &[]).await?;
     c.exec(COUNT_HOUR_TABLE, &[]).await?;
     c.exec(COUNT_MINUTE_TABLE, &[]).await?;
+    c.exec(MILESTONE_HOUR_TABLE, &[]).await?;
+    for column in MILESTONE_HOUR_COLUMNS {
+        c.exec(column, &[]).await?;
+    }
+    c.exec(crate::speed_records::SPEED_RECORD_TABLE, &[]).await?;
+    c.exec(crate::replies::POST_REPLY_TABLE, &[]).await?;
     c.exec(SPLIT_AUTHOR_TABLE, &[]).await.map(|_| ())
 }
 
-async fn current_split_shapes(pool: &mut Option<MySqlPool>, mysql: &cgg_core::MysqlConfig) -> Result<Vec<SplitShape>> {
+async fn current_threads(
+    pool: &mut Option<MySqlPool>,
+    mysql: &cgg_core::MysqlConfig,
+) -> Result<Vec<stats::models::Thread>> {
     if pool.is_none() {
         *pool = Some(mysql.pool(1).await?);
     }
     let Some(p) = pool.as_ref() else {
         return Ok(Vec::new());
     };
-    Ok(split_shapes(&stats::db::load_all_threads(p).await?))
+    stats::db::load_all_threads(p).await
 }
 
 fn yesterday_start_us() -> u64 {
@@ -1171,9 +1241,24 @@ async fn rollups_loop(c: Client, mysql: cgg_core::MysqlConfig) {
         if let Err(e) = refresh_rollups(&c, from, None).await {
             tracing::warn!("clickhouse: rollup refresh: {e:#}");
         }
-        let shapes = current_split_shapes(&mut pool, &mysql).await;
-        if let Err(e) = async { refresh_splits(&c, &shapes?, from).await }.await {
+        let threads = match current_threads(&mut pool, &mysql).await {
+            Ok(t) => t,
+            Err(e) => {
+                tracing::warn!("clickhouse: thread shapes: {e:#}");
+                continue;
+            }
+        };
+        if let Err(e) = refresh_splits(&c, &split_shapes(&threads), from).await {
             tracing::warn!("clickhouse: split refresh: {e:#}");
+        }
+        if let Err(e) = refresh_milestones(&c, &milestone_shapes(&threads), from).await {
+            tracing::warn!("clickhouse: milestone refresh: {e:#}");
+        }
+        if let Err(e) = crate::speed_records::refresh(&c, &threads).await {
+            tracing::warn!("clickhouse: speed refresh: {e:#}");
+        }
+        if let Err(e) = crate::replies::refresh(&c).await {
+            tracing::warn!("clickhouse: reply refresh: {e:#}");
         }
     }
 }
@@ -1192,10 +1277,17 @@ pub async fn rollup_backfill_command(cfg: ClickhouseConfig, pool: MySqlPool) -> 
         refresh_rollups(&c, 0, Some(thread)).await?;
         println!("thread {thread}: rollups rebuilt");
     }
-    for shape in split_shapes(&stats::db::load_all_threads(&pool).await?) {
+    let threads = stats::db::load_all_threads(&pool).await?;
+    for shape in split_shapes(&threads) {
         refresh_splits(&c, &[shape], 0).await?;
         println!("thread {}: splits of {} rebuilt", shape.thread, shape.size);
     }
+    for shape in milestone_shapes(&threads) {
+        refresh_milestones(&c, &[shape], 0).await?;
+        println!("thread {}: milestones rebuilt", shape.thread);
+    }
+    crate::speed_records::rebuild(&c, &threads).await?;
+    crate::replies::rebuild(&c).await?;
     println!("rollup backfill done");
     Ok(())
 }

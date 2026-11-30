@@ -1,3 +1,4 @@
+pub mod games;
 pub mod query_preset;
 
 use anyhow::{Context, Result};

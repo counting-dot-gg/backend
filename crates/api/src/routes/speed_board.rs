@@ -1,0 +1,169 @@
+use crate::error::{ApiError, ApiResult};
+use crate::http::{JsonBody, Reply};
+use crate::routes::thread::{ms_to_us, speed_reply, viewer, visible_threads};
+use crate::search::{self, Params, string_array};
+use crate::session::MaybeUser;
+use crate::state::AppState;
+use crate::statsread::store;
+use axum::Router;
+use axum::extract::State;
+use axum::http::StatusCode;
+use axum::routing::post;
+use serde_json::{Value, json};
+
+const GET: u8 = 1;
+const SPLIT: u8 = 2;
+const SPLITS_KEPT_PER_COUNTER: usize = 100;
+
+pub fn routes() -> Router<AppState> {
+    Router::new().route("/stats/speed", post(speed))
+}
+
+const EFFECTIVE_FAKE: &str = "transform(concat(toString(startNumber), ':', toString(endNumber)), \
+     {mkeys:Array(String)}, {mvals:Array(UInt8)}, fake)";
+
+fn records_sql(kind: u8, range: &str) -> String {
+    let base = format!("threadId = {{thread:UInt16}} AND kind = {kind}{range}");
+    let kept = if kind == SPLIT {
+        format!(
+            " AND endId IN (SELECT endId FROM (SELECT endId, row_number() OVER (PARTITION BY q, {EFFECTIVE_FAKE} \
+             ORDER BY timeUs, endId) AS r FROM speed_record FINAL ARRAY JOIN qualified AS q WHERE {base}) \
+             WHERE r <= {SPLITS_KEPT_PER_COUNTER})"
+        )
+    } else {
+        String::new()
+    };
+    format!(
+        "SELECT startUuid, endUuid, toFloat64(timeUs) / 1000 AS time, startCount, endCount, \
+         toFloat64(startNumber) AS startNumber, toFloat64(endNumber) AS endNumber, \
+         arraySort(qualified) AS qualified, \
+         {EFFECTIVE_FAKE} AS isFake FROM speed_record FINAL WHERE {base}{kept} ORDER BY timeUs, endId \
+         FORMAT JSONEachRow"
+    )
+}
+
+fn range_sql(from_us: Option<u64>, to_us: Option<u64>, params: &mut Params) -> String {
+    let mut out = String::new();
+    if let Some(f) = from_us {
+        out.push_str(" AND endMs >= {from:Int64}");
+        params.push(("param_from", (f / 1000).to_string()));
+    }
+    if let Some(t) = to_us {
+        out.push_str(" AND endMs < {to:Int64}");
+        params.push(("param_to", (t / 1000).to_string()));
+    }
+    out
+}
+
+fn record_json(row: &Value, kind: u8) -> Value {
+    let mut o = json!({
+        "start": row["startUuid"], "end": row["endUuid"], "time": row["time"],
+        "startCount": row["startCount"], "endCount": row["endCount"],
+        "startCountNumber": row["startNumber"], "endCountNumber": row["endNumber"],
+        "qualifiedCounters": row["qualified"],
+    });
+    if kind == SPLIT {
+        o["isFake"] = json!(row["isFake"].as_u64() == Some(1));
+    }
+    o
+}
+
+async fn marks(state: &AppState, thread: &str) -> (Vec<String>, Vec<i64>) {
+    store::hgetall(state, &format!("stats:split_fake:{thread}"))
+        .await
+        .into_iter()
+        .map(|(k, v)| (k, i64::from(v == "1")))
+        .unzip()
+}
+
+async fn speed(State(state): State<AppState>, MaybeUser(user): MaybeUser, body: JsonBody) -> ApiResult<Reply> {
+    let Some(ch) = state.cfg.stats_query.clone() else {
+        return Err(ApiError::bare(StatusCode::SERVICE_UNAVAILABLE));
+    };
+    let kind = match body.str("type") {
+        Some("speed") => GET,
+        Some("splitSpeed") => SPLIT,
+        _ => return Err(ApiError::bare(StatusCode::BAD_REQUEST)),
+    };
+    let viewer = viewer(&state, user.as_ref()).await?;
+    let name = body.str("thread").unwrap_or_default().to_owned();
+    let Some(thread) = visible_threads(&state, viewer.as_ref())
+        .await?
+        .into_iter()
+        .find(|t| t.name == name || t.uuid == name)
+    else {
+        return Err(ApiError::bare(StatusCode::NOT_FOUND));
+    };
+    let (keys, vals) = marks(&state, &thread.name).await;
+    let mut params: Params = vec![
+        ("param_thread", thread.id.to_string()),
+        ("param_mkeys", string_array(&keys)),
+        ("param_mvals", search::number_array(&vals)),
+    ];
+    let range = range_sql(ms_to_us(body.get("from")), ms_to_us(body.get("to")), &mut params);
+    let text = search::run(&state.http, &ch, records_sql(kind, &range), &params)
+        .await
+        .map_err(|e| {
+            tracing::warn!("speed records: {e:#}");
+            ApiError::bare(StatusCode::SERVICE_UNAVAILABLE)
+        })?;
+    let records: Vec<Value> = text
+        .lines()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .map(|r| record_json(&r, kind))
+        .collect();
+    let sort = body
+        .str("sortOrder")
+        .filter(|s| matches!(*s, "slowest" | "newest" | "oldest"))
+        .unwrap_or("fastest");
+    let kind_name = if kind == GET { "speed" } else { "splitSpeed" };
+    speed_reply(&state, &thread.name, kind_name, sort, &body, records).await
+}
+
+pub(crate) async fn split_qualified(
+    state: &AppState,
+    thread: &str,
+    start: i64,
+    end: i64,
+) -> ApiResult<Option<Vec<String>>> {
+    let Some(ch) = state.cfg.stats_query.clone() else {
+        return Err(ApiError::bare(StatusCode::SERVICE_UNAVAILABLE));
+    };
+    let Some(id) = visible_threads(state, None)
+        .await?
+        .into_iter()
+        .find(|t| t.name == thread)
+        .map(|t| t.id)
+    else {
+        return Ok(None);
+    };
+    let params: Params = vec![
+        ("param_thread", id.to_string()),
+        ("param_start", start.to_string()),
+        ("param_end", end.to_string()),
+    ];
+    let sql = format!(
+        "SELECT qualified FROM speed_record FINAL WHERE threadId = {{thread:UInt16}} AND kind = {SPLIT}          AND startNumber = {{start:Int64}} AND endNumber = {{end:Int64}} LIMIT 1 FORMAT JSONEachRow"
+    );
+    let text = search::run(&state.http, &ch, sql, &params)
+        .await
+        .map_err(|_| ApiError::bare(StatusCode::SERVICE_UNAVAILABLE))?;
+    Ok(text
+        .lines()
+        .find_map(|l| serde_json::from_str::<Value>(l).ok())
+        .map(|row| crate::routes::thread::strings(&row["qualified"])))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn splits_keep_each_counters_hundred_best_and_gets_keep_all() {
+        let splits = records_sql(SPLIT, "");
+        assert!(splits.contains("ARRAY JOIN qualified AS q") && splits.contains("WHERE r <= 100"));
+        assert!(splits.contains(&format!("PARTITION BY q, {EFFECTIVE_FAKE}")));
+        let gets = records_sql(GET, " AND endMs >= {from:Int64}");
+        assert!(!gets.contains("ARRAY JOIN") && gets.contains("kind = 1 AND endMs >= {from:Int64}"));
+    }
+}

@@ -15,6 +15,17 @@ pub const TABLE_SQL: &str = "CREATE TABLE IF NOT EXISTS query_preset (\
     KEY query_preset_uses (uses)\
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci";
 
+pub const STAR_TABLE_SQL: &str = "CREATE TABLE IF NOT EXISTS query_preset_star (\
+    presetId INT NOT NULL, \
+    counterUuid VARCHAR(255) NOT NULL, \
+    createdAt BIGINT NOT NULL, \
+    PRIMARY KEY (presetId, counterUuid), \
+    KEY query_preset_star_counter (counterUuid)\
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci";
+
+pub const STAR_COLUMNS: &str = "(SELECT COUNT(*) FROM query_preset_star s WHERE s.presetId = p.id) AS stars, \
+    EXISTS(SELECT 1 FROM query_preset_star m WHERE m.presetId = p.id AND m.counterUuid = ?) AS starred";
+
 pub const PUBLIC_FROM: &str = "query_preset p JOIN counters c ON c.uuid = p.ownerUuid";
 pub const PUBLIC_WHERE: &str =
     "p.deleted = 0 AND p.hidden = 0 AND c.roles NOT LIKE '%banned%' AND c.roles NOT LIKE '%muted%'";

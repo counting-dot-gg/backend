@@ -8,7 +8,7 @@ use std::pin::Pin;
 use std::time::{Duration, Instant};
 
 use crate::clickhouse::{Clickhouse, expected_rows, first_difference};
-use crate::client::Client;
+use crate::client::{Client, Event};
 use crate::env::{Account, Target, ThreadSpec, seed};
 use crate::server::Socket;
 
@@ -52,7 +52,11 @@ impl Ctx {
 
 type Case = for<'a> fn(&'a mut Ctx) -> Pin<Box<dyn Future<Output = Result<()>> + 'a>>;
 
-const THREADS: [ThreadSpec; 16] = [
+const THREADS: [ThreadSpec; 17] = [
+    ThreadSpec {
+        name: "main",
+        allow_double_posts: false,
+    },
     ThreadSpec {
         name: "h_order",
         allow_double_posts: false,
@@ -119,7 +123,7 @@ const THREADS: [ThreadSpec; 16] = [
     },
 ];
 
-const CASES: [(&str, Case); 21] = [
+const CASES: [(&str, Case); 22] = [
     ("counts_alternate_in_order", |c| Box::pin(counts_alternate_in_order(c))),
     ("wrong_count_is_rejected", |c| Box::pin(wrong_count_is_rejected(c))),
     ("double_post_is_rejected", |c| Box::pin(double_post_is_rejected(c))),
@@ -167,6 +171,9 @@ const CASES: [(&str, Case); 21] = [
     ("watch_catches_up_from_the_newest_seen", |c| {
         Box::pin(watch_catches_up_from_the_newest_seen(c))
     }),
+    ("rob_reveals_nothing_to_watchers", |c| {
+        Box::pin(rob_reveals_nothing_to_watchers(c))
+    }),
 ];
 
 pub async fn run(bin: &Path, target: &Target, workdir: &Path, only: Option<&str>) -> Result<Vec<CaseResult>> {
@@ -207,7 +214,7 @@ pub async fn run(bin: &Path, target: &Target, workdir: &Path, only: Option<&str>
     Ok(results)
 }
 
-fn verdict(e: &crate::client::Event) -> (bool, Option<i64>) {
+fn verdict(e: &Event) -> (bool, Option<i64>) {
     let p = &e.data["post"];
     (
         p["isValidCount"].as_bool().unwrap_or(false),
@@ -398,6 +405,20 @@ async fn repeated_chat_watch_broadcasts_once(ctx: &mut Ctx) -> Result<()> {
     listener
         .quiet_for(Duration::from_secs(1), |e| e.name == "chat_watcher_count")
         .await
+}
+
+fn reveals_the_bank(e: &Event) -> bool {
+    matches!(e.name.as_str(), "bank" | "dailyRobs" | "setCounter")
+}
+
+async fn rob_reveals_nothing_to_watchers(ctx: &mut Ctx) -> Result<()> {
+    let mut watcher = ctx.watching(0, "main").await?;
+    watcher.quiet_for(Duration::from_secs(1), reveals_the_bank).await?;
+    let mut robber = ctx.watching(1, "main").await?;
+    ensure!(post_and_see(&mut robber, "main", "1").await?.0, "1 should be valid");
+    robber.emit("rob", Value::Null)?;
+    robber.wait_for(WAIT, |e| e.name == "rob_result").await?;
+    watcher.quiet_for(Duration::from_secs(1), reveals_the_bank).await
 }
 
 async fn reddit_post_is_not_relayed(ctx: &mut Ctx) -> Result<()> {

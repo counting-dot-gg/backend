@@ -700,7 +700,7 @@ pub static COUNTER: Entity = Entity {
             prop: "lastRob",
             column: "lastRob",
             kind: Kind::Str,
-            hidden: false,
+            hidden: true,
         },
         Column {
             prop: "emoji",

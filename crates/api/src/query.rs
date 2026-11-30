@@ -5,8 +5,9 @@ use post_codec::Flag;
 
 pub const MAX_DIMS: usize = 2;
 pub const DEFAULT_LIMIT: u32 = 25;
-pub const MAX_LIMIT: u32 = 500;
+pub const MAX_LIMIT: u32 = 10_000;
 pub const MAX_TIME_ROWS: u32 = 10_000;
+pub const MAX_POINTS_PER_SERIES: u32 = 4_000;
 pub const DEFAULT_SERIES: u32 = 8;
 pub const MAX_SERIES: u32 = 20;
 pub(crate) const LOCAL_TIME: &str = "toDateTime(intDiv(tsUs, 1000000), 'America/New_York')";
@@ -21,7 +22,12 @@ pub enum Measure {
     Together,
     RollTime,
     Seconds,
+    ReplyTime,
+    ReplyAverage,
+    MistakeRate,
 }
+
+const REPLY_CAP_MS: u32 = 600_000;
 
 impl Measure {
     pub fn parse(s: Option<&str>) -> Measure {
@@ -33,6 +39,9 @@ impl Measure {
             Some("together") => Measure::Together,
             Some("rollTime") => Measure::RollTime,
             Some("seconds") => Measure::Seconds,
+            Some("replyTime") => Measure::ReplyTime,
+            Some("replyAverage") => Measure::ReplyAverage,
+            Some("mistakeRate") => Measure::MistakeRate,
             _ => Measure::Counts,
         }
     }
@@ -47,6 +56,9 @@ impl Measure {
             Measure::Together => "together",
             Measure::RollTime => "rollTime",
             Measure::Seconds => "seconds",
+            Measure::ReplyTime => "replyTime",
+            Measure::ReplyAverage => "replyAverage",
+            Measure::MistakeRate => "mistakeRate",
         }
     }
 
@@ -62,7 +74,23 @@ impl Measure {
             Measure::Together => "sum(n)".into(),
             Measure::RollTime => "max(id)".into(),
             Measure::Seconds => "uniqExact(intDiv(tsUs, 1000000)) * 1000".into(),
+            Measure::ReplyTime => format!(
+                "toUInt64(ifNotFinite(quantileBFloat16If(0.5)(gapMs, bitAnd(flags, {both}) = {both} AND gapMs <= {REPLY_CAP_MS}), 0))",
+                both = is_count | valid
+            ),
+            Measure::ReplyAverage => format!(
+                "toUInt64(ifNotFinite(avgIf(gapMs, bitAnd(flags, {both}) = {both} AND gapMs <= {REPLY_CAP_MS}), 0))",
+                both = is_count | valid
+            ),
+            Measure::MistakeRate => format!(
+                "toUInt64(round(1000000 * countIf(bitAnd(flags, {both}) = {is_count}) / greatest(countIf(bitAnd(flags, {is_count}) != 0), 1)))",
+                both = is_count | valid
+            ),
         }
+    }
+
+    pub fn reads_replies(self) -> bool {
+        matches!(self, Measure::ReplyTime | Measure::ReplyAverage | Measure::MistakeRate)
     }
 }
 
@@ -77,8 +105,8 @@ pub enum Dim {
     Hour,
     HourOfDay,
     Weekday,
-    LastDigit,
-    LastTwo,
+    SplitPlace,
+    GetPlace,
     Range,
     Partner,
     Pair,
@@ -99,8 +127,8 @@ impl Dim {
             "hour" => Dim::Hour,
             "hourOfDay" => Dim::HourOfDay,
             "weekday" => Dim::Weekday,
-            "lastDigit" => Dim::LastDigit,
-            "lastTwo" => Dim::LastTwo,
+            "splitPlace" => Dim::SplitPlace,
+            "getPlace" => Dim::GetPlace,
             "range" => Dim::Range,
             "partner" => Dim::Partner,
             "pair" => Dim::Pair,
@@ -119,8 +147,8 @@ impl Dim {
             Dim::Hour => "hour",
             Dim::HourOfDay => "hourOfDay",
             Dim::Weekday => "weekday",
-            Dim::LastDigit => "lastDigit",
-            Dim::LastTwo => "lastTwo",
+            Dim::SplitPlace => "splitPlace",
+            Dim::GetPlace => "getPlace",
             Dim::Range => "range",
             Dim::Partner => "partner",
             Dim::Pair => "pair",
@@ -135,14 +163,18 @@ impl Dim {
             Dim::Month => format!("toStartOfMonth({LOCAL_TIME})"),
             Dim::Week => format!("toStartOfWeek({LOCAL_TIME}, 0)"),
             Dim::Day => format!("toDate({LOCAL_TIME})"),
-            Dim::Hour => format!("formatDateTime(toStartOfHour({LOCAL_TIME}), '%Y-%m-%d %H:00')"),
+            Dim::Hour => format!("toStartOfHour({LOCAL_TIME})"),
             Dim::HourOfDay => format!("toHour({LOCAL_TIME})"),
             Dim::Weekday => format!("toDayOfWeek({LOCAL_TIME})"),
-            Dim::LastDigit => "validCountNumber % 10".into(),
-            Dim::LastTwo => "validCountNumber % 100".into(),
+            Dim::SplitPlace => place_sql("split_sizes"),
+            Dim::GetPlace => place_sql("get_sizes"),
             Dim::Range => "intDiv(validCountNumber, {range:Int64}) * {range:Int64}".into(),
             Dim::Partner | Dim::Pair => "authorUUID".into(),
         }
+    }
+
+    pub fn is_place(self) -> bool {
+        matches!(self, Dim::SplitPlace | Dim::GetPlace)
     }
 
     fn rollup_sql(self) -> Option<String> {
@@ -153,7 +185,7 @@ impl Dim {
             Dim::Month => "toStartOfMonth(hour)".into(),
             Dim::Week => "toStartOfWeek(hour, 0)".into(),
             Dim::Day => "toDate(hour)".into(),
-            Dim::Hour => "formatDateTime(hour, '%Y-%m-%d %H:00')".into(),
+            Dim::Hour => "hour".into(),
             Dim::HourOfDay => "toHour(hour)".into(),
             Dim::Weekday => "toDayOfWeek(hour)".into(),
             _ => return None,
@@ -183,8 +215,12 @@ impl Dim {
         matches!(self, Dim::Counter | Dim::Partner)
     }
 
+    pub fn lists_people(self) -> bool {
+        matches!(self, Dim::Counter | Dim::Partner | Dim::Pair)
+    }
+
     pub fn is_numeric(self) -> bool {
-        matches!(self, Dim::LastDigit | Dim::LastTwo | Dim::Range)
+        matches!(self, Dim::Range)
     }
 }
 
@@ -196,6 +232,16 @@ pub enum Pattern {
     EndsWith(String),
     Contains(String),
     MultipleOf(i64),
+    Get,
+    Assist,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Milestone {
+    pub thread: i64,
+    pub get_size: i64,
+    pub offset: i64,
+    pub reset: bool,
 }
 
 fn digit_arg(arg: &str) -> Option<String> {
@@ -212,6 +258,8 @@ impl Pattern {
             "endsWith" => digit_arg(arg).map(Pattern::EndsWith),
             "contains" => digit_arg(arg).map(Pattern::Contains),
             "multipleOf" => arg.parse::<i64>().ok().filter(|n| *n >= 2).map(Pattern::MultipleOf),
+            "get" => Some(Pattern::Get),
+            "assist" => Some(Pattern::Assist),
             _ => None,
         }
     }
@@ -268,6 +316,48 @@ pub struct Query {
     pub author_ids: Vec<i64>,
     pub excluded_ids: Vec<i64>,
     pub roll: i64,
+    pub milestones: Vec<Milestone>,
+    pub places: Vec<Place>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Place {
+    pub thread: i64,
+    pub split: i64,
+    pub get: i64,
+    pub offset: i64,
+}
+
+fn shape_of(array: &str, default: i64) -> String {
+    format!("transform(threadId, {{place_threads:Array(UInt16)}}, {{{array}:Array(Int64)}}, toInt64({default}))")
+}
+
+fn place_sql(sizes: &str) -> String {
+    format!(
+        "((target - {} - 1) % {}) + 1",
+        shape_of("place_offsets", 0),
+        shape_of(sizes, 1)
+    )
+}
+
+pub fn uses_replies(q: &Query) -> bool {
+    q.measure.reads_replies() || q.dims.iter().any(|d| d.is_place())
+}
+
+fn place_conditions(q: &Query, conds: &mut Vec<String>, params: &mut Params) {
+    if !q.dims.iter().any(|d| d.is_place()) {
+        return;
+    }
+    let column = |f: fn(&Place) -> i64| number_array(&q.places.iter().map(f).collect::<Vec<_>>());
+    params.push(("param_place_threads", column(|p| p.thread)));
+    params.push(("param_place_offsets", column(|p| p.offset)));
+    params.push(("param_split_sizes", column(|p| p.split)));
+    params.push(("param_get_sizes", column(|p| p.get)));
+    conds.push("has({place_threads:Array(UInt16)}, threadId)".into());
+    conds.push(format!("target > {}", shape_of("place_offsets", 0)));
+    if q.dims.contains(&Dim::GetPlace) {
+        conds.push(format!("{} > 0", shape_of("get_sizes", 0)));
+    }
 }
 
 pub const ROLL_SIZES: [i64; 5] = [100, 1_000, 10_000, 100_000, 1_000_000];
@@ -282,6 +372,7 @@ pub enum Invalid {
     PartnerShape,
     RollShape,
     SecondsShape,
+    ReplyShape,
 }
 
 pub fn validate(q: &Query) -> Result<(), Invalid> {
@@ -301,16 +392,24 @@ pub fn validate(q: &Query) -> Result<(), Invalid> {
     if q.measure == Measure::RollTime {
         let one_axis = match q.dims.as_slice() {
             [] => true,
-            [d] => !d.is_entity() && !matches!(d, Dim::HourOfDay | Dim::Weekday | Dim::LastDigit | Dim::LastTwo),
+            [d] => !d.is_entity() && !d.is_place() && !matches!(d, Dim::HourOfDay | Dim::Weekday),
             _ => false,
         };
         if q.threads.len() != 1 || !one_axis || q.pattern.is_some() {
             return Err(Invalid::RollShape);
         }
     }
-    if q.measure == Measure::Seconds && (q.authors.len() != 1 || q.dims.iter().any(|d| d.is_entity() || d.is_numeric()))
+    if q.measure == Measure::Seconds
+        && milestone_column(q).is_none()
+        && (q.authors.len() != 1 || q.dims.iter().any(|d| d.is_entity() || d.is_numeric() || d.is_place()))
     {
         return Err(Invalid::SecondsShape);
+    }
+    if uses_replies(q)
+        && (matches!(q.measure, Measure::RollTime | Measure::Together | Measure::Seconds)
+            || matches!(q.pattern, Some(Pattern::Get | Pattern::Assist)))
+    {
+        return Err(Invalid::ReplyShape);
     }
     let partnered = q.dims.iter().any(|d| matches!(d, Dim::Partner | Dim::Pair));
     if q.measure == Measure::Together {
@@ -326,8 +425,9 @@ pub fn validate(q: &Query) -> Result<(), Invalid> {
 
 pub fn row_limit(q: &Query) -> u32 {
     let time_only = !q.dims.is_empty() && q.dims.iter().all(|d| !d.is_entity());
-    let series_split = split_series(q).is_some();
-    if time_only || series_split {
+    if split_series(q).is_some() {
+        MAX_TIME_ROWS.max(q.series.clamp(1, MAX_SERIES) * MAX_POINTS_PER_SERIES)
+    } else if time_only {
         MAX_TIME_ROWS
     } else {
         q.limit.clamp(1, MAX_LIMIT)
@@ -409,7 +509,69 @@ fn number_conditions(q: &Query, conds: &mut Vec<String>, params: &mut Params) {
             conds.push("validCountNumber % {multiple:Int64} = 0".into());
             params.push(("param_multiple", n.to_string()));
         }
+        Some(Pattern::Get | Pattern::Assist) => {}
     }
+}
+
+const POST_COLUMNS: &str = "threadId, id, tsUs, flags, validCountNumber, thread, authorId, authorUUID";
+
+fn displayed_number() -> String {
+    post_codec::milestone::displayed_number()
+}
+
+fn get_shapes(milestones: &[&Milestone]) -> Vec<((i64, i64), Vec<i64>)> {
+    let mut shapes: Vec<((i64, i64), Vec<i64>)> = Vec::new();
+    for m in milestones.iter().filter(|m| m.get_size > 0) {
+        let key = (m.get_size, m.offset);
+        match shapes.iter_mut().find(|(k, _)| *k == key) {
+            Some((_, ids)) => ids.push(m.thread),
+            None => shapes.push((key, vec![m.thread])),
+        }
+    }
+    shapes
+}
+
+fn get_branches(number: &str, ahead: i64, milestones: &[&Milestone]) -> Vec<String> {
+    let n = format!("({number} + {ahead})");
+    get_shapes(milestones)
+        .into_iter()
+        .map(|((size, offset), ids)| {
+            let ids = ids.iter().map(i64::to_string).collect::<Vec<_>>().join(", ");
+            let lands = if offset == 0 {
+                format!("{n} % {size} = 0")
+            } else {
+                format!("{n} > {offset} AND ({n} - {offset}) % {size} = 0")
+            };
+            format!("SELECT {POST_COLUMNS} FROM post WHERE threadId IN ({ids}) AND {lands}")
+        })
+        .collect()
+}
+
+fn milestone_ahead(q: &Query) -> Option<i64> {
+    match q.pattern {
+        Some(Pattern::Get) => Some(0),
+        Some(Pattern::Assist) => Some(1),
+        _ => None,
+    }
+}
+
+fn post_source(q: &Query) -> String {
+    if uses_replies(q) {
+        return "post_reply".into();
+    }
+    let Some(ahead) = milestone_ahead(q) else {
+        return "post".into();
+    };
+    let (reset, counted): (Vec<&Milestone>, Vec<&Milestone>) = q.milestones.iter().partition(|m| m.reset);
+    let branches = [
+        get_branches("validCountNumber", ahead, &counted),
+        get_branches(&displayed_number(), ahead, &reset),
+    ]
+    .concat();
+    if branches.is_empty() {
+        return format!("(SELECT {POST_COLUMNS} FROM post WHERE 0)");
+    }
+    format!("({})", branches.join(" UNION ALL "))
 }
 
 fn where_clause(q: &Query) -> (String, Params) {
@@ -435,6 +597,7 @@ fn where_clause(q: &Query) -> (String, Params) {
         params.push(("param_to", to.to_string()));
     }
     number_conditions(q, &mut conds, &mut params);
+    place_conditions(q, &mut conds, &mut params);
     (conds.join(" AND "), params)
 }
 
@@ -514,7 +677,14 @@ fn partner_sql(q: &Query, top_only: bool) -> (String, Params) {
     )
 }
 
-const ROLLUP: &str = "count_hour FINAL";
+pub const LIVE_HOURS: &str = concat!(
+    "(SELECT hour, threadId, authorId, authorUUID, posts, counts, mistakes, comments FROM count_hour FINAL ",
+    "WHERE hour < (SELECT toStartOfHour(toDateTime(intDiv(max(v), 1000), 'America/New_York')) FROM count_hour) ",
+    "UNION ALL SELECT toStartOfHour(toDateTime(intDiv(tsUs, 1000000), 'America/New_York')) AS hour, threadId, authorId, ",
+    "authorUUID, toUInt32(1) AS posts, toUInt32(bitAnd(flags, 5) = 5) AS counts, toUInt32(bitAnd(flags, 5) = 1) AS mistakes, ",
+    "toUInt32(bitAnd(flags, 16) != 0) AS comments FROM post WHERE bitAnd(flags, 64) = 0 ",
+    "AND tsUs >= toUInt64(toUnixTimestamp((SELECT toStartOfHour(toDateTime(intDiv(max(v), 1000), 'America/New_York')) FROM count_hour))) * 1000000)"
+);
 const ZONE_HOUR: &str = "toStartOfHour(toDateTime(intDiv({{}:UInt64}, 1000000), 'America/New_York'))";
 
 fn rollup_measure(m: Measure) -> Option<&'static str> {
@@ -528,6 +698,61 @@ fn rollup_measure(m: Measure) -> Option<&'static str> {
     })
 }
 
+pub fn milestone_column(q: &Query) -> Option<&'static str> {
+    if q.min.is_some() || q.max.is_some() || !q.dims.iter().all(|d| d.rollup_sql().is_some()) {
+        return None;
+    }
+    match (q.measure, &q.pattern) {
+        (Measure::Counts, Some(Pattern::Get)) => Some("gets"),
+        (Measure::Counts, Some(Pattern::Assist)) => Some("assists"),
+        (Measure::Counts, Some(Pattern::Palindrome)) => Some("palindromes"),
+        (Measure::Counts, Some(Pattern::Repdigit)) => Some("repdigits"),
+        (Measure::Seconds, None) if q.authors.len() != 1 || q.dims.iter().any(|d| d.is_entity()) => Some("seconds"),
+        _ => None,
+    }
+}
+
+pub const MILESTONE_CUTOFF: &str =
+    "(SELECT toStartOfHour(toDateTime(intDiv(max(v), 1000), 'America/New_York')) FROM milestone_hour)";
+
+fn tail_milestones(column: &str, milestones: &[Milestone]) -> String {
+    use post_codec::milestone::{PALINDROME, REPDIGIT, lands_on_get, milestone_number, valid_count};
+    let lands = |ahead: i64| {
+        let shapes: Vec<String> = milestones
+            .iter()
+            .filter(|m| m.get_size > 0)
+            .map(|m| {
+                format!(
+                    "(threadId = {} AND {})",
+                    m.thread,
+                    lands_on_get(&milestone_number(m.reset), ahead, m.get_size, m.offset)
+                )
+            })
+            .collect();
+        if shapes.is_empty() {
+            "0".to_owned()
+        } else {
+            format!("({})", shapes.join(" OR "))
+        }
+    };
+    let valid = valid_count();
+    match column {
+        "gets" => format!("countIf({valid} AND {})", lands(0)),
+        "assists" => format!("countIf({valid} AND {})", lands(1)),
+        "palindromes" => format!("countIf({valid} AND {PALINDROME})"),
+        "repdigits" => format!("countIf({valid} AND {REPDIGIT})"),
+        _ => "uniqExact(intDiv(tsUs, 1000000))".to_owned(),
+    }
+}
+
+fn live_milestones(column: &str, milestones: &[Milestone]) -> String {
+    format!(
+        "(SELECT hour, threadId, authorId, authorUUID, {column} FROM milestone_hour FINAL WHERE hour < {MILESTONE_CUTOFF}          UNION ALL SELECT toStartOfHour(toDateTime(intDiv(tsUs, 1000000), 'America/New_York')) AS hour, threadId, authorId,          any(authorUUID) AS authorUUID, toUInt32({}) AS {column} FROM post WHERE bitAnd(flags, {}) = 0          AND tsUs >= toUInt64(toUnixTimestamp({MILESTONE_CUTOFF})) * 1000000 GROUP BY hour, threadId, authorId)",
+        tail_milestones(column, milestones),
+        Flag::Deleted.bit(),
+    )
+}
+
 pub fn uses_rollup(q: &Query) -> bool {
     rollup_measure(q.measure).is_some()
         && q.min.is_none()
@@ -536,7 +761,7 @@ pub fn uses_rollup(q: &Query) -> bool {
         && q.dims.iter().all(|d| d.rollup_sql().is_some())
 }
 
-fn rollup_sql(q: &Query, top_only: bool) -> (String, Params) {
+fn rollup_sql(q: &Query, top_only: bool, source: &str, value: &str) -> (String, Params) {
     let mut conds = vec!["threadId IN {threads:Array(UInt16)}".to_owned()];
     let mut params: Params = vec![("param_threads", number_array(&q.threads))];
     if !q.authors.is_empty() {
@@ -556,11 +781,10 @@ fn rollup_sql(q: &Query, top_only: bool) -> (String, Params) {
         params.push(("param_to", t.to_string()));
     }
     let mut where_sql = conds.join(" AND ");
-    let value = rollup_measure(q.measure).unwrap_or("sum(posts)");
     if let Some(entity) = split_series(q).filter(|_| top_only) {
         let k = entity.rollup_sql().unwrap_or_default();
         where_sql = format!(
-            "{where_sql} AND {k} IN (SELECT {k} FROM {ROLLUP} WHERE {where_sql} GROUP BY {k} ORDER BY {value} DESC LIMIT {{series:UInt32}})"
+            "{where_sql} AND {k} IN (SELECT {k} FROM {source} WHERE {where_sql} GROUP BY {k} ORDER BY {value} DESC LIMIT {{series:UInt32}})"
         );
         params.push(("param_series", q.series.clamp(1, MAX_SERIES).to_string()));
     }
@@ -579,13 +803,13 @@ fn rollup_sql(q: &Query, top_only: bool) -> (String, Params) {
             .collect::<Vec<_>>()
             .join(", ");
         (
-            format!(" GROUP BY {ks}"),
+            format!(" GROUP BY {ks} HAVING v > 0"),
             format!(" ORDER BY {}", q.sort.sql(q.dims.len())),
         )
     };
     (
         format!(
-            "SELECT {select} FROM {ROLLUP} WHERE {where_sql}{group}{order} LIMIT {} FORMAT TSV",
+            "SELECT {select} FROM {source} WHERE {where_sql}{group}{order} LIMIT {} FORMAT TSV",
             row_limit(q) + 1
         ),
         params,
@@ -601,31 +825,137 @@ fn grouped_sql(q: &Query, top_only: bool) -> (String, Params) {
         return partner_sql(q, top_only);
     }
     if uses_rollup(q) {
-        return rollup_sql(q, top_only);
+        let value = rollup_measure(q.measure).unwrap_or("sum(posts)");
+        return rollup_sql(q, top_only, LIVE_HOURS, value);
+    }
+    if let Some(column) = milestone_column(q) {
+        let value = if column == "seconds" {
+            "sum(seconds) * 1000".to_owned()
+        } else {
+            format!("sum({column})")
+        };
+        return rollup_sql(q, top_only, &live_milestones(column, &q.milestones), &value);
     }
     if q.measure == Measure::Seconds && q.dims.is_empty() {
         let (where_sql, params) = where_clause(q);
+        let source = post_source(q);
         return (
             format!(
-                "SELECT sum(c) AS v FROM (SELECT intDiv(tsUs, 86400000000) AS dd, uniqExact(intDiv(tsUs, 1000000)) * 1000 AS c                  FROM post WHERE {where_sql} GROUP BY dd) FORMAT TSV"
+                "SELECT sum(c) AS v FROM (SELECT intDiv(tsUs, 86400000000) AS dd, uniqExact(intDiv(tsUs, 1000000)) * 1000 AS c                  FROM {source} WHERE {where_sql} GROUP BY dd) FORMAT TSV"
             ),
             params,
         );
     }
     let (mut where_sql, mut params) = where_clause(q);
+    let source = post_source(q);
     if let Some(entity) = split_series(q).filter(|_| top_only) {
         where_sql = format!(
-            "{where_sql} AND {key} IN (SELECT {key} FROM post WHERE {where_sql} GROUP BY {key} ORDER BY {m} DESC LIMIT {{series:UInt32}})",
+            "{where_sql} AND {key} IN (SELECT {key} FROM {source} WHERE {where_sql} GROUP BY {key} ORDER BY {m} DESC LIMIT {{series:UInt32}})",
             key = entity.sql(),
             m = q.measure.sql(),
         );
         params.push(("param_series", q.series.clamp(1, MAX_SERIES).to_string()));
     }
-    (assemble(q, "post", &where_sql, |d| d.sql()), params)
+    (assemble(q, &source, &where_sql, |d| d.sql()), params)
+}
+
+const ENDING_SHARE: f64 = 0.9;
+const ENDING_MAX_CHARS: u32 = 16;
+
+struct PlaceScan {
+    key: String,
+    from: String,
+}
+
+fn place_scan(q: &Query) -> Option<PlaceScan> {
+    let [thread] = q.threads.as_slice() else {
+        return None;
+    };
+    let dim = q.dims.iter().find(|d| d.is_place())?;
+    let place = q.places.iter().find(|p| p.thread == *thread)?;
+    let size = if *dim == Dim::GetPlace { place.get } else { place.split };
+    if size <= 0 {
+        return None;
+    }
+    let offset = place.offset;
+    Some(PlaceScan {
+        key: format!("toString(((validCountNumber - {offset} - 1) % {size}) + 1)"),
+        from: format!(
+            "post WHERE threadId = {thread} AND bitAnd(flags, {deleted}) = 0 AND {valid} AND validCountNumber > {offset}",
+            deleted = Flag::Deleted.bit(),
+            valid = post_codec::milestone::valid_count(),
+        ),
+    })
+}
+
+pub fn place_endings_sql(q: &Query) -> Option<String> {
+    let scan = place_scan(q)?;
+    Some(format!(
+        "SELECT {key} AS k, right(argMax({typed}, validCountNumber), {ENDING_MAX_CHARS}) FROM {from} GROUP BY k FORMAT JSONCompactEachRow",
+        key = scan.key,
+        from = scan.from,
+        typed = post_codec::milestone::shown_count(),
+    ))
+}
+
+fn ending_coverage_sql(scan: &PlaceScan) -> String {
+    format!(
+        "SELECT k, count(), sumForEach(arrayMap(i -> toUInt64(endsWith(t, right(c, i))), range(1, length(c) + 1))) FROM (          SELECT {key} AS k, {typed} AS t, transform(k, {{keys:Array(String)}}, {{candidates:Array(String)}}, '') AS c          FROM {from} AND has({{keys:Array(String)}}, {key})) GROUP BY k FORMAT JSONCompactEachRow",
+        key = scan.key,
+        from = scan.from,
+        typed = post_codec::milestone::shown_count(),
+    )
+}
+
+const SEPARATORS: [char; 3] = [' ', ',', '_'];
+
+pub fn widely_shared(candidate: &str, total: u64, ends_with: &[u64]) -> Option<String> {
+    let needed = (total as f64 * ENDING_SHARE).ceil() as u64;
+    let len = ends_with.iter().rposition(|n| *n >= needed)? + 1;
+    let chars: Vec<char> = candidate.chars().collect();
+    let start = chars.len().checked_sub(len)?;
+    let mut label: String = chars[start..].iter().collect();
+    let cut_mid_word = (start == 0 || chars[start - 1].is_alphanumeric()) && chars[start].is_alphanumeric();
+    if cut_mid_word && let Some(space) = label.find(' ') {
+        label = label[space..].to_owned();
+    }
+    let label = label.trim_start_matches(SEPARATORS);
+    (!label.is_empty()).then(|| label.to_owned())
+}
+
+pub async fn place_endings(http: &reqwest::Client, cfg: &PostSearch, q: &Query) -> Result<Vec<(String, String)>> {
+    let (Some(scan), Some(sql)) = (place_scan(q), place_endings_sql(q)) else {
+        return Ok(Vec::new());
+    };
+    let candidates: Vec<(String, String)> = run(http, cfg, sql, &Vec::new())
+        .await?
+        .lines()
+        .filter_map(|line| {
+            let (key, latest): (String, String) = serde_json::from_str(line).ok()?;
+            (!latest.is_empty()).then_some((key, latest))
+        })
+        .collect();
+    if candidates.is_empty() {
+        return Ok(Vec::new());
+    }
+    let (keys, values): (Vec<String>, Vec<String>) = candidates.iter().cloned().unzip();
+    let params: Params = vec![
+        ("param_keys", string_array(&keys)),
+        ("param_candidates", string_array(&values)),
+    ];
+    let body = run(http, cfg, ending_coverage_sql(&scan), &params).await?;
+    Ok(body
+        .lines()
+        .filter_map(|line| {
+            let (key, total, ends_with): (String, u64, Vec<u64>) = serde_json::from_str(line).ok()?;
+            let candidate = &candidates.iter().find(|(k, _)| *k == key)?.1;
+            Some((key, widely_shared(candidate, total, &ends_with)?))
+        })
+        .collect())
 }
 
 pub fn has_totals(q: &Query) -> bool {
-    !q.dims.is_empty() && q.measure != Measure::RollTime && q.measure != Measure::Seconds
+    !q.dims.is_empty() && q.measure != Measure::RollTime && q.measure != Measure::Seconds && !q.measure.reads_replies()
 }
 
 pub fn axis_index(q: &Query) -> Option<usize> {
@@ -842,6 +1172,8 @@ mod tests {
             author_ids: vec![],
             excluded_ids: vec![],
             roll: DEFAULT_ROLL,
+            milestones: vec![],
+            places: vec![],
         }
     }
 
@@ -861,8 +1193,8 @@ mod tests {
             Dim::Hour,
             Dim::HourOfDay,
             Dim::Weekday,
-            Dim::LastDigit,
-            Dim::LastTwo,
+            Dim::SplitPlace,
+            Dim::GetPlace,
             Dim::Range,
         ];
         let measures = [
@@ -951,7 +1283,8 @@ mod tests {
     #[test]
     fn time_posting_counts_distinct_seconds_from_posts() {
         let mut q = query(Measure::Seconds, vec![Dim::Month]);
-        assert_eq!(validate(&q), Err(Invalid::SecondsShape));
+        assert_eq!(validate(&q), Ok(()));
+        assert!(sql(&q).0.contains("sum(seconds) * 1000 AS v") && sql(&q).0.contains("FROM milestone_hour FINAL"));
         q.authors = vec!["a".into()];
         assert_eq!(validate(&q), Ok(()));
         let (s, _) = sql(&q);
@@ -961,6 +1294,9 @@ mod tests {
         q.dims = vec![];
         assert!(sql(&q).0.contains("GROUP BY dd"));
         q.dims = vec![Dim::Counter];
+        assert_eq!(validate(&q), Ok(()));
+        assert_eq!(milestone_column(&q), Some("seconds"));
+        q.dims = vec![Dim::SplitPlace];
         assert_eq!(validate(&q), Err(Invalid::SecondsShape));
     }
 
@@ -970,7 +1306,7 @@ mod tests {
         q.from_us = Some(1);
         q.excluded = vec!["b".into()];
         let (s, params) = sql(&q);
-        assert!(s.contains("FROM count_hour FINAL") && !s.contains("FROM post"));
+        assert!(s.contains(&format!("FROM {LIVE_HOURS} WHERE")));
         assert!(s.contains("sum(counts) AS v") && s.contains("toStartOfMonth(hour) AS k1"));
         assert!(s.contains("hour >= toStartOfHour(toDateTime(intDiv({from:UInt64}"));
         assert!(s.contains("authorUUID NOT IN {excluded:Array(String)}"));
@@ -978,7 +1314,7 @@ mod tests {
         let mut numbered = query(Measure::Counts, vec![Dim::Counter]);
         numbered.pattern = Some(Pattern::Palindrome);
         assert!(!uses_rollup(&numbered) && sql(&numbered).0.contains("FROM post"));
-        assert!(!uses_rollup(&query(Measure::Counts, vec![Dim::LastDigit])));
+        assert!(!uses_rollup(&query(Measure::Counts, vec![Dim::SplitPlace])));
         assert!(!uses_rollup(&query(Measure::Together, vec![Dim::Pair])));
     }
 
@@ -1076,7 +1412,7 @@ mod tests {
         assert!(s.contains(&format!("bitAnd(flags, {both}) = {both}")));
         assert!(s.contains("intDiv(validCountNumber, {range:Int64})"));
         assert_eq!(param(&params, "param_range"), Some("10000"));
-        assert!(param(&sql(&query(Measure::Posts, vec![Dim::LastTwo])).1, "param_range").is_none());
+        assert!(param(&sql(&query(Measure::Posts, vec![Dim::SplitPlace])).1, "param_range").is_none());
     }
 
     #[test]
@@ -1110,12 +1446,55 @@ mod tests {
     }
 
     #[test]
+    fn gets_read_displayed_numbers_only_in_reset_threads() {
+        let mut q = query(Measure::Counts, vec![Dim::Counter]);
+        q.pattern = Some(Pattern::Assist);
+        assert_eq!(milestone_column(&q), Some("assists"));
+        assert!(sql(&q).0.contains("sum(assists) AS v"));
+        q.min = Some(1);
+        q.milestones = vec![
+            Milestone {
+                thread: 1,
+                get_size: 1000,
+                offset: 0,
+                reset: false,
+            },
+            Milestone {
+                thread: 2,
+                get_size: 100,
+                offset: 50,
+                reset: true,
+            },
+        ];
+        let (s, _) = sql(&q);
+        assert!(!uses_rollup(&q));
+        assert!(s.contains("FROM post WHERE threadId IN (1) AND (validCountNumber + 1) % 1000 = 0 UNION ALL"));
+        assert!(s.contains("FROM post WHERE threadId IN (2) AND (toInt64OrNull("));
+        assert!(s.contains("'[,_ ]', '')) + 1) > 50 AND"));
+    }
+
+    #[test]
+    fn live_hours_count_like_the_rollup() {
+        let valid_count = Flag::IsCount.bit() | Flag::Valid.bit();
+        assert!(LIVE_HOURS.contains(&format!("bitAnd(flags, {valid_count}) = {valid_count}) AS counts")));
+        assert!(LIVE_HOURS.contains(&format!(
+            "bitAnd(flags, {valid_count}) = {}) AS mistakes",
+            Flag::IsCount.bit()
+        )));
+        assert!(LIVE_HOURS.contains(&format!("bitAnd(flags, {}) != 0) AS comments", Flag::HasComment.bit())));
+        assert!(LIVE_HOURS.contains(&format!("FROM post WHERE bitAnd(flags, {}) = 0", Flag::Deleted.bit())));
+    }
+
+    #[test]
     fn time_by_entity_keeps_only_the_top_series() {
         let q = query(Measure::Counts, vec![Dim::Month, Dim::Counter]);
         let (s, params) = sql(&q);
-        assert!(s.contains("authorUUID IN (SELECT authorUUID FROM count_hour FINAL WHERE"));
+        assert!(s.contains(&format!("authorUUID IN (SELECT authorUUID FROM {LIVE_HOURS} WHERE")));
         assert_eq!(param(&params, "param_series"), Some("8"));
-        assert_eq!(row_limit(&q), MAX_TIME_ROWS);
+        assert_eq!(row_limit(&q), 8 * MAX_POINTS_PER_SERIES);
+        let mut many = q.clone();
+        many.series = 20;
+        assert_eq!(row_limit(&many), 20 * MAX_POINTS_PER_SERIES);
         let pairs = query(Measure::Counts, vec![Dim::Counter, Dim::Thread]);
         assert!(!sql(&pairs).0.contains("{series:UInt32}"));
         assert_eq!(row_limit(&pairs), DEFAULT_LIMIT);
@@ -1137,9 +1516,62 @@ mod tests {
         );
         assert_eq!(validate(&query(Measure::Counters, vec![Dim::Month])), Ok(()));
         assert_eq!(
-            validate(&query(Measure::Mistakes, vec![Dim::LastDigit])),
+            validate(&query(Measure::Mistakes, vec![Dim::Range])),
             Err(Invalid::MistakesByNumber)
         );
+        assert_eq!(validate(&query(Measure::Mistakes, vec![Dim::GetPlace])), Ok(()));
+        assert_eq!(
+            validate(&query(Measure::RollTime, vec![Dim::SplitPlace])),
+            Err(Invalid::RollShape)
+        );
+    }
+
+    #[test]
+    fn endings_need_ninety_percent_of_posts() {
+        assert_eq!(widely_shared("001", 100, &[100, 95, 95]), Some("001".into()));
+        assert_eq!(widely_shared("3001", 100, &[100, 99, 99, 10]), Some("001".into()));
+        assert_eq!(widely_shared("L1", 100, &[11, 1]), None);
+        assert_eq!(
+            widely_shared("sand one", 100, &[100, 100, 100, 100, 95, 95, 95, 95]),
+            Some("one".into())
+        );
+        assert_eq!(
+            widely_shared("052,050", 100, &[100, 100, 100, 100, 5, 1, 1]),
+            Some("050".into())
+        );
+        let mut q = query(Measure::Counts, vec![Dim::SplitPlace]);
+        q.threads = vec![3];
+        q.places = vec![Place {
+            thread: 3,
+            split: 100,
+            get: 1000,
+            offset: 0,
+        }];
+        assert!(place_endings_sql(&q).is_some_and(|s| s.contains("% 100) + 1")));
+        q.threads = vec![3, 4];
+        assert!(place_endings_sql(&q).is_none());
+    }
+
+    #[test]
+    fn places_and_reply_measures_read_the_reply_table() {
+        let mut q = query(Measure::ReplyTime, vec![Dim::SplitPlace, Dim::Counter]);
+        q.places = vec![Place {
+            thread: 1,
+            split: 1000,
+            get: 10_000,
+            offset: 0,
+        }];
+        let (s, params) = sql(&q);
+        assert!(s.contains("FROM post_reply WHERE") && s.contains("quantileBFloat16If(0.5)(gapMs"));
+        assert!(s.contains("has({place_threads:Array(UInt16)}, threadId)"));
+        assert_eq!(param(&params, "param_split_sizes"), Some("[1000]"));
+        assert!(!has_totals(&q));
+        let mut gets = query(Measure::Counts, vec![Dim::GetPlace]);
+        gets.places = q.places.clone();
+        assert!(sql(&gets).0.contains("FROM post_reply") && has_totals(&gets));
+        let mut get_pattern = query(Measure::MistakeRate, vec![Dim::Counter]);
+        get_pattern.pattern = Some(Pattern::Get);
+        assert_eq!(validate(&get_pattern), Err(Invalid::ReplyShape));
     }
 
     #[test]

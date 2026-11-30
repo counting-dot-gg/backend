@@ -554,17 +554,12 @@ async fn watch(app: &App, s: &SocketRef, request: &Value) {
         return;
     }
     let Some(h) = app.thread(name) else { return };
-    let (uuid, roulette, post_bans, is_main) = {
+    let (uuid, roulette, post_bans) = {
         let m = h.meta.read();
         if !m.visible_to_counter(counter.as_deref()) {
             return;
         }
-        (
-            m.uuid.clone(),
-            m.validation_type == "roulette",
-            m.post_bans.clone(),
-            m.name == "main",
-        )
+        (m.uuid.clone(), m.validation_type == "roulette", m.post_bans.clone())
     };
     if app.cfg.regional.movable(name) {
         s.emit("thread_owner", &crate::regional::info(app, name)).ok();
@@ -590,23 +585,13 @@ async fn watch(app: &App, s: &SocketRef, request: &Value) {
     if let Some((post, c)) = last {
         s.emit("lastCount", &json!({ "lastCount": &*post, "lastCounter": &c.json }))
             .ok();
-        let (hoc, robs) = {
+        let hoc = {
             let d = app.daily.lock();
-            (
-                d.threads.contains_key(&uuid).then(|| d.hoc(&uuid)),
-                is_main.then(|| d.robs_json()),
-            )
+            d.threads.contains_key(&uuid).then(|| d.hoc(&uuid))
         };
         if let Some(hoc) = hoc {
             s.emit("dailyHOC", &hoc).ok();
-            if let Some(r) = robs {
-                s.emit("dailyRobs", &r).ok();
-            }
         }
-    }
-    let bank = app.daily.lock().bank;
-    if let Some(b) = bank {
-        s.emit("bank", &b).ok();
     }
     if roulette {
         let cs = app.counters_of(&post_bans).await;

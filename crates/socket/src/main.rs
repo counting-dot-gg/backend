@@ -31,7 +31,9 @@ mod persister;
 mod rank;
 mod regional;
 mod regional_log;
+mod replies;
 mod shuffle;
+mod speed_records;
 mod splits;
 mod stats_audit;
 mod sync;
@@ -83,6 +85,12 @@ async fn main() -> Result<()> {
             anyhow::bail!("clickhouse-rollups needs CLICKHOUSE_URL");
         };
         return clickhouse::rollup_backfill_command(ch, pool).await;
+    }
+    if std::env::args().nth(1).as_deref() == Some("speed-records") {
+        let Some(ch) = cfg.clickhouse.clone() else {
+            anyhow::bail!("speed-records needs CLICKHOUSE_URL");
+        };
+        return speed_records::rebuild_command(ch, pool).await;
     }
 
     writer_lock::acquire(&cfg.mysql).await?.keep();

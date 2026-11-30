@@ -426,16 +426,6 @@ async fn new_day(app: &Arc<App>) {
     for u in uuids {
         app.to(format!("thread_{u}"), "dailyHOC", &json!({})).await;
     }
-    if let Ok(robs) = crate::daily::today_robs(app, now_ms()).await {
-        let ids: Vec<String> = robs
-            .iter()
-            .filter_map(|r| r["counterUUID"].as_str().map(str::to_owned))
-            .collect();
-        let counters = app.counters_of(&ids).await;
-        let mut d = app.daily.lock();
-        d.robs = robs;
-        d.rob_counters = counters;
-    }
 }
 
 async fn lottery(app: &Arc<App>, old: &ThreadMeta) {
