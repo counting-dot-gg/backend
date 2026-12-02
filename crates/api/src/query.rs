@@ -30,6 +30,19 @@ pub enum Measure {
 const REPLY_CAP_MS: u32 = 600_000;
 
 impl Measure {
+    pub fn zero_is_absent(self) -> bool {
+        matches!(
+            self,
+            Measure::Posts
+                | Measure::Counts
+                | Measure::Mistakes
+                | Measure::Comments
+                | Measure::Counters
+                | Measure::Together
+                | Measure::Seconds
+        )
+    }
+
     pub fn parse(s: Option<&str>) -> Measure {
         match s {
             Some("posts") => Measure::Posts,
@@ -441,15 +454,6 @@ fn split_series(q: &Query) -> Option<Dim> {
     }
 }
 
-pub(crate) fn repdigits() -> Vec<i64> {
-    (2..=18u32)
-        .flat_map(|len| {
-            let ones = (10i64.pow(len) - 1) / 9;
-            (1..=9).map(move |d| d * ones)
-        })
-        .collect()
-}
-
 pub(crate) fn straights() -> Vec<i64> {
     let mut out = Vec::new();
     for len in 3..=10usize {
@@ -487,12 +491,8 @@ fn number_conditions(q: &Query, conds: &mut Vec<String>, params: &mut Params) {
     }
     match &q.pattern {
         None => {}
-        Some(Pattern::Palindrome) => conds
-            .push("validCountNumber >= 10 AND toString(validCountNumber) = reverse(toString(validCountNumber))".into()),
-        Some(Pattern::Repdigit) => {
-            conds.push("validCountNumber IN {repdigits:Array(Int64)}".into());
-            params.push(("param_repdigits", number_array(&repdigits())));
-        }
+        Some(Pattern::Palindrome) => conds.push(post_codec::milestone::palindrome()),
+        Some(Pattern::Repdigit) => conds.push(post_codec::milestone::repdigit()),
         Some(Pattern::Straight) => {
             conds.push("validCountNumber IN {straights:Array(Int64)}".into());
             params.push(("param_straights", number_array(&straights())));
@@ -617,7 +617,14 @@ fn assemble(q: &Query, from: &str, where_sql: &str, key: impl Fn(Dim) -> String)
             .collect::<Vec<_>>()
             .join(", ");
         (
-            format!(" GROUP BY {ks}"),
+            format!(
+                " GROUP BY {ks}{}",
+                if q.measure.zero_is_absent() {
+                    " HAVING v > 0"
+                } else {
+                    ""
+                }
+            ),
             format!(" ORDER BY {}", q.sort.sql(q.dims.len())),
         )
     };
@@ -716,7 +723,7 @@ pub const MILESTONE_CUTOFF: &str =
     "(SELECT toStartOfHour(toDateTime(intDiv(max(v), 1000), 'America/New_York')) FROM milestone_hour)";
 
 fn tail_milestones(column: &str, milestones: &[Milestone]) -> String {
-    use post_codec::milestone::{PALINDROME, REPDIGIT, lands_on_get, milestone_number, valid_count};
+    use post_codec::milestone::{lands_on_get, milestone_number, palindrome, repdigit, valid_count};
     let lands = |ahead: i64| {
         let shapes: Vec<String> = milestones
             .iter()
@@ -739,8 +746,8 @@ fn tail_milestones(column: &str, milestones: &[Milestone]) -> String {
     match column {
         "gets" => format!("countIf({valid} AND {})", lands(0)),
         "assists" => format!("countIf({valid} AND {})", lands(1)),
-        "palindromes" => format!("countIf({valid} AND {PALINDROME})"),
-        "repdigits" => format!("countIf({valid} AND {REPDIGIT})"),
+        "palindromes" => format!("countIf({valid} AND {})", palindrome()),
+        "repdigits" => format!("countIf({valid} AND {})", repdigit()),
         _ => "uniqExact(intDiv(tsUs, 1000000))".to_owned(),
     }
 }
@@ -955,7 +962,12 @@ pub async fn place_endings(http: &reqwest::Client, cfg: &PostSearch, q: &Query) 
 }
 
 pub fn has_totals(q: &Query) -> bool {
-    !q.dims.is_empty() && q.measure != Measure::RollTime && q.measure != Measure::Seconds && !q.measure.reads_replies()
+    !q.dims.is_empty()
+        && q.measure != Measure::RollTime
+        && q.measure != Measure::Seconds
+        && q.measure != Measure::Counters
+        && !(q.measure == Measure::Together && q.dims.iter().any(|d| d.is_person()) && q.author_ids.len() != 1)
+        && !q.measure.reads_replies()
 }
 
 pub fn axis_index(q: &Query) -> Option<usize> {
@@ -1426,11 +1438,24 @@ mod tests {
     }
 
     #[test]
-    fn repdigits_cover_every_length_from_two_digits() {
-        let all = repdigits();
-        assert_eq!(all.len(), 17 * 9);
-        assert!(all.contains(&11) && all.contains(&777) && all.contains(&999_999_999_999_999_999));
-        assert!(!all.contains(&7) && !all.contains(&121));
+    fn totals_only_for_measures_that_add_up() {
+        assert!(has_totals(&query(Measure::Counts, vec![Dim::Counter])));
+        assert!(!has_totals(&query(Measure::Counters, vec![Dim::Thread])));
+        assert!(!has_totals(&query(Measure::Together, vec![Dim::Counter])));
+        assert!(has_totals(&query(Measure::Together, vec![Dim::Pair])));
+        let mut one = query(Measure::Together, vec![Dim::Partner]);
+        one.author_ids = vec![7];
+        assert!(has_totals(&one));
+    }
+
+    #[test]
+    fn raw_rows_without_any_counts_are_left_out() {
+        let mut q = query(Measure::Comments, vec![Dim::Counter]);
+        q.min = Some(1);
+        assert!(sql(&q).0.contains("HAVING v > 0"));
+        let mut rate = query(Measure::MistakeRate, vec![Dim::Counter]);
+        rate.min = Some(1);
+        assert!(!sql(&rate).0.contains("HAVING v > 0"));
     }
 
     #[test]
@@ -1597,7 +1622,8 @@ mod tests {
         let (s, params) = totals_sql(&q).unwrap();
         assert!(s.starts_with("SELECT k1, sum(v) FROM (") && s.contains("GROUP BY k1 FORMAT TSV"));
         assert!(param(&params, "param_series").is_none());
-        let pairs = query(Measure::Together, vec![Dim::Month, Dim::Partner]);
+        let mut pairs = query(Measure::Together, vec![Dim::Month, Dim::Partner]);
+        pairs.author_ids = vec![7];
         assert!(totals_sql(&pairs).unwrap().0.contains("GROUP BY k1 FORMAT TSV"));
     }
 

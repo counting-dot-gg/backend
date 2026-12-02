@@ -9,6 +9,18 @@ const FAKE_AVERAGE_THRESHOLD_NS: i64 = 80_000_000;
 const MIN_STREAK_LENGTH: usize = 2;
 const MIN_AUTHOR_POSTS_FOR_FAKE_CHECK: usize = 3;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RunLength {
+    UnderTenMinutesPerGet,
+    Any,
+}
+
+impl RunLength {
+    fn allows(self, time_us: i64, limit_us: i64) -> bool {
+        self == Self::Any || time_us < limit_us
+    }
+}
+
 pub fn compute_speed(
     all_thread_posts: &[Post],
     lookback: &[Post],
@@ -16,6 +28,26 @@ pub fn compute_speed(
     thread: &Thread,
     boundary_posts: &HashMap<(String, i64), Post>,
     last_mistake_post: Option<&Post>,
+) -> Vec<SpeedEntry> {
+    speed_records(
+        all_thread_posts,
+        lookback,
+        gets,
+        thread,
+        boundary_posts,
+        last_mistake_post,
+        RunLength::UnderTenMinutesPerGet,
+    )
+}
+
+pub fn speed_records(
+    all_thread_posts: &[Post],
+    lookback: &[Post],
+    gets: &[Post],
+    thread: &Thread,
+    boundary_posts: &HashMap<(String, i64), Post>,
+    last_mistake_post: Option<&Post>,
+    length: RunLength,
 ) -> Vec<SpeedEntry> {
     let mut speed = Vec::new();
     let mut clipped = 0usize;
@@ -72,7 +104,7 @@ pub fn compute_speed(
         let speed_time =
             (uuid_parse_to_nano(&posts_between.last().unwrap().uuid) - uuid_parse_to_nano(&first_valid.uuid)) / 1_000;
 
-        if speed_time <= 0 || speed_time >= MAX_SPEED_TIME_US {
+        if speed_time <= 0 || !length.allows(speed_time, MAX_SPEED_TIME_US) {
             continue;
         }
 
@@ -151,6 +183,7 @@ pub fn compute_split_speed(
         thread,
         boundary_posts,
         last_mistake_post,
+        RunLength::UnderTenMinutesPerGet,
     );
     prune_split_records(&mut records, SPLITS_KEPT_PER_COUNTER);
     records
@@ -163,6 +196,7 @@ pub fn split_speed_records(
     thread: &Thread,
     boundary_posts: &HashMap<(String, i64), Post>,
     last_mistake_post: Option<&Post>,
+    length: RunLength,
 ) -> Vec<SplitSpeedEntry> {
     let mut split_speed: Vec<SplitSpeedEntry> = Vec::new();
     let mut clipped = 0usize;
@@ -219,7 +253,7 @@ pub fn split_speed_records(
         let speed_time =
             (uuid_parse_to_nano(&posts_between.last().unwrap().uuid) - uuid_parse_to_nano(&first_valid.uuid)) / 1_000;
 
-        if speed_time <= 0 || speed_time >= thread.counts_per_split as i64 * MAX_SPEED_TIME_US {
+        if speed_time <= 0 || !length.allows(speed_time, thread.counts_per_split as i64 * MAX_SPEED_TIME_US) {
             continue;
         }
 
@@ -513,4 +547,16 @@ pub fn boundary_lookups_needed(gets: &[Post], thread: &Thread, is_split: bool) -
 #[cfg(test)]
 pub fn qualified_counters_for_test(posts: &[Post], first_valid_author: Option<&str>) -> Vec<String> {
     qualified_counters(posts, first_valid_author)
+}
+
+#[cfg(test)]
+mod run_length_tests {
+    use super::*;
+
+    #[test]
+    fn only_the_capped_length_drops_long_runs() {
+        assert!(RunLength::UnderTenMinutesPerGet.allows(MAX_SPEED_TIME_US - 1, MAX_SPEED_TIME_US));
+        assert!(!RunLength::UnderTenMinutesPerGet.allows(MAX_SPEED_TIME_US, MAX_SPEED_TIME_US));
+        assert!(RunLength::Any.allows(MAX_SPEED_TIME_US * 1_000, MAX_SPEED_TIME_US));
+    }
 }

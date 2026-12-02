@@ -674,14 +674,14 @@ async fn collections(
     b: &Base,
     me: &str,
     endings_in: &[i64],
-) -> anyhow::Result<(Vec<Tier>, u64)> {
+) -> anyhow::Result<Vec<Tier>> {
     let mut params = b.params.clone();
     params.push(("param_me", me.to_owned()));
     params.push(("param_ending_threads", number_array(endings_in)));
     params.push(("param_tiers", number_array(&ENDING_TIERS.map(i64::from))));
     let widest = 10u64.pow(*ENDING_TIERS.iter().max().unwrap_or(&2));
     let sql = format!(
-        "SELECT d, intDiv(e % toUInt64(pow(10, d)), toUInt64(pow(10, d - 2))) AS cell, uniqExact(e % toUInt64(pow(10, d))),          (SELECT uniqExact(threadId) FROM post WHERE {base} AND authorUUID = {{me:String}})          FROM (SELECT DISTINCT toUInt64(validCountNumber % {widest}) AS e FROM post                WHERE {base} AND validCountNumber >= 0 AND authorUUID = {{me:String}}                AND threadId IN {{ending_threads:Array(UInt16)}})          ARRAY JOIN {{tiers:Array(UInt8)}} AS d GROUP BY d, cell ORDER BY d, cell FORMAT TSV",
+        "SELECT d, intDiv(e % toUInt64(pow(10, d)), toUInt64(pow(10, d - 2))) AS cell, uniqExact(e % toUInt64(pow(10, d)))          FROM (SELECT DISTINCT toUInt64(validCountNumber % {widest}) AS e FROM post                WHERE {base} AND validCountNumber >= 0 AND authorUUID = {{me:String}}                AND threadId IN {{ending_threads:Array(UInt16)}})          ARRAY JOIN {{tiers:Array(UInt8)}} AS d GROUP BY d, cell ORDER BY d, cell FORMAT TSV",
         base = b.sql
     );
     let body = run(http, cfg, sql, &params).await?;
@@ -692,17 +692,15 @@ async fn collections(
             cells: vec![0; TIER_CELLS],
         })
         .collect();
-    let mut threads = 0;
     for row in tsv(&body) {
         let num = |i: usize| row.get(i).and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
-        threads = num(3);
         if let Some(t) = tiers.iter_mut().find(|t| u64::from(t.digits) == num(0))
             && let Some(cell) = t.cells.get_mut(num(1) as usize)
         {
             *cell = num(2);
         }
     }
-    Ok((tiers, threads))
+    Ok(tiers)
 }
 
 pub fn tiers_json(tiers: &[Tier]) -> Vec<Value> {
@@ -795,7 +793,7 @@ async fn personal(State(state): State<AppState>, MaybeUser(user): MaybeUser, bod
     )
     .map_err(failed)?;
     let single_threads = ending_threads(&visible, &threads, false);
-    let (per_day, ranks, (endings, threads_counted)) = tokio::try_join!(
+    let (per_day, ranks, endings) = tokio::try_join!(
         days(http, &cfg, &b, &me),
         best_ranks(http, &cfg, &b, &me),
         collections(http, &cfg, &b, &me, &single_threads),
@@ -816,6 +814,7 @@ async fn personal(State(state): State<AppState>, MaybeUser(user): MaybeUser, bod
         counted_threads(http, &cfg, &b, &me)
     )
     .map_err(failed)?;
+    let threads_total = visible.iter().filter(|t| t.counting && threads.contains(&t.id)).count();
     let missing: Vec<Value> = missing_threads(&visible, &threads, &counted)
         .into_iter()
         .map(|t| json!({ "uuid": t.uuid, "name": t.name, "title": t.title }))
@@ -853,8 +852,8 @@ async fn personal(State(state): State<AppState>, MaybeUser(user): MaybeUser, bod
             "yearRank": rank_json(Grain::Year),
         },
         "collections": {
-            "threads": threads_counted,
-            "threadsTotal": visible.iter().filter(|t| t.counting && threads.contains(&t.id)).count(),
+            "threads": threads_total - missing.len(),
+            "threadsTotal": threads_total,
             "missing": missing,
             "endings": tiers_json(&endings),
         },
@@ -1378,7 +1377,7 @@ async fn detail(State(state): State<AppState>, MaybeUser(user): MaybeUser, body:
             json!({ "hour": moment_json(hour), "minute": moment_json(minute), "second": moment_json(second) })
         }
         "tiers" => {
-            let (tiers, _) = collections(http, &cfg, &b, &me, &endings_in).await.map_err(failed)?;
+            let tiers = collections(http, &cfg, &b, &me, &endings_in).await.map_err(failed)?;
             json!({ "endings": tiers_json(&tiers) })
         }
         "endings" => {
@@ -1517,6 +1516,7 @@ mod tests {
             id,
             uuid: format!("u{id}"),
             double: false,
+            reset: false,
             counting: id != 4,
             name: format!("t{id}"),
             title: format!("T{id}"),

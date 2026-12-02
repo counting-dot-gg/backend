@@ -464,29 +464,96 @@ async fn personal_speed(State(state): State<AppState>, MaybeUser(user): MaybeUse
     Ok(reply((*payload).clone()))
 }
 
+const SPEED_GET: u8 = 1;
+const SPEED_SPLIT: u8 = 2;
+
+fn my_speed_records_sql() -> &'static str {
+    "SELECT threadId, toFloat64(timeUs) / 1000 AS time, toFloat64(startNumber) AS startNumber, \
+     toFloat64(endNumber) AS endNumber, qualified, toFloat64(endMs - intDiv(timeUs, 1000)) AS startMs, \
+     transform(concat(toString(threadId), ':', toString(startNumber), ':', toString(endNumber)), \
+     {mkeys:Array(String)}, {mvals:Array(UInt8)}, fake) AS isFake \
+     FROM speed_record FINAL \
+     WHERE threadId IN {threads:Array(UInt16)} AND kind = {kind:UInt8} AND has(qualified, {me:String}) \
+     FORMAT JSONEachRow"
+}
+
+fn speed_row_record(row: &Value) -> Option<(i64, Value)> {
+    let thread = row["threadId"].as_i64()?;
+    Some((
+        thread,
+        json!({
+            "time": js_number(&row["time"]),
+            "startCountNumber": js_number(&row["startNumber"]),
+            "endCountNumber": js_number(&row["endNumber"]),
+            "qualifiedCounters": row["qualified"],
+            "startMs": js_number(&row["startMs"]) as i64,
+            "isFake": row["isFake"].as_u64() == Some(1),
+        }),
+    ))
+}
+
+async fn split_fake_marks(state: &AppState, threads: &[VisibleThread]) -> (Vec<String>, Vec<i64>) {
+    let mut keys = Vec::new();
+    let mut vals = Vec::new();
+    for t in threads {
+        for (k, v) in store::hgetall(state, &format!("stats:split_fake:{}", t.name)).await {
+            keys.push(format!("{}:{k}", t.id));
+            vals.push(i64::from(v == "1"));
+        }
+    }
+    (keys, vals)
+}
+
+async fn my_speed_records(
+    state: &AppState,
+    threads: &[VisibleThread],
+    me: &str,
+    kind: &str,
+) -> anyhow::Result<HashMap<i64, Vec<Value>>> {
+    let cfg = state
+        .cfg
+        .stats_query
+        .as_ref()
+        .ok_or_else(|| anyhow::anyhow!("stats query is not configured"))?;
+    let split = kind == "splitSpeed";
+    let (keys, vals) = if split {
+        split_fake_marks(state, threads).await
+    } else {
+        (Vec::new(), Vec::new())
+    };
+    let ids: Vec<i64> = threads.iter().map(|t| t.id).collect();
+    let params = vec![
+        ("param_threads", number_array(&ids)),
+        ("param_kind", (if split { SPEED_SPLIT } else { SPEED_GET }).to_string()),
+        ("param_me", me.to_owned()),
+        ("param_mkeys", crate::search::string_array(&keys)),
+        ("param_mvals", number_array(&vals)),
+    ];
+    let body = run(&state.http, cfg, my_speed_records_sql().to_owned(), &params).await?;
+    let mut out: HashMap<i64, Vec<Value>> = HashMap::new();
+    for (thread, record) in body
+        .lines()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .filter_map(|row| speed_row_record(&row))
+    {
+        out.entry(thread).or_default().push(record);
+    }
+    Ok(out)
+}
+
+const OUTLIER_FACTOR: f64 = 10.0;
+
+pub fn without_outliers(runs: &[(i64, f64)]) -> Vec<(i64, f64)> {
+    let best = runs.iter().map(|r| r.1).fold(0.0, f64::max);
+    runs.iter().copied().filter(|r| r.1 * OUTLIER_FACTOR >= best).collect()
+}
+
 async fn thread_progress(
     state: &AppState,
     thread: &VisibleThread,
-    me: &str,
-    kind: &str,
+    own: &[Value],
     solo: bool,
 ) -> anyhow::Result<Option<Value>> {
-    let stats = store::load_thread_stats(
-        state,
-        &thread.name,
-        ThreadStatsOpts {
-            full: true,
-            include_rollup: true,
-            ..Default::default()
-        },
-    )
-    .await;
-    let records: Vec<Value> = stats
-        .get("all")
-        .and_then(|a| a[kind].as_array())
-        .cloned()
-        .unwrap_or_default();
-    let own = my_records(state, thread, me, kind, &records).await?;
     let mine: Vec<&Value> = own.iter().filter(|r| eligible(r, solo)).collect();
     let steps = pb_steps(&mine);
     if steps.is_empty() {
@@ -497,7 +564,7 @@ async fn thread_progress(
         .iter()
         .filter_map(|r| Some((*when.get(&(js_number(&r["startCountNumber"]) as i64))?, rate_of(r))))
         .collect();
-    let typical: Vec<Value> = rolling_rates(&dated, cgg_web::now_ms())
+    let typical: Vec<Value> = rolling_rates(&without_outliers(&dated), cgg_web::now_ms())
         .into_iter()
         .map(|(m, r)| json!([m, (r * 1000.0).round() / 1000.0]))
         .collect();
@@ -549,10 +616,15 @@ async fn speed_across_threads(
     if let Some(hit) = CACHE.get(&key).filter(|h| h.0.elapsed() < TTL) {
         return Ok(reply((*hit.1).clone()));
     }
+    let mut records = my_speed_records(&state, &threads, &me, &kind).await.map_err(|e| {
+        tracing::warn!("speed records for {me}: {e:#}");
+        ApiError::bare(StatusCode::SERVICE_UNAVAILABLE)
+    })?;
     let found: Vec<Value> = stream::iter(threads)
         .map(|t| {
-            let (state, me, kind) = (state.clone(), me.clone(), kind.clone());
-            async move { thread_progress(&state, &t, &me, &kind, solo).await }
+            let own = records.remove(&t.id).unwrap_or_default();
+            let state = state.clone();
+            async move { thread_progress(&state, &t, &own, solo).await }
         })
         .buffer_unordered(THREADS_AT_ONCE)
         .collect::<Vec<_>>()
@@ -637,6 +709,13 @@ mod tests {
             vec![(rolling_rates(&[(jan, 2.0)], jan)[0].0, 2.0)]
         );
         assert!(rolling_rates(&[], jan).is_empty());
+    }
+
+    #[test]
+    fn runs_over_ten_times_slower_than_the_best_are_outliers() {
+        let runs = [(1, 5.0), (2, 0.5), (3, 0.49), (4, 2.0)];
+        assert_eq!(without_outliers(&runs), vec![(1, 5.0), (2, 0.5), (4, 2.0)]);
+        assert!(without_outliers(&[]).is_empty());
     }
 
     #[test]

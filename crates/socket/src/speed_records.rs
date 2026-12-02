@@ -5,7 +5,7 @@ use anyhow::Result;
 use post_codec::{Flag, derive, tsv};
 use sqlx::mysql::MySqlPool;
 use stats::models::{Post, SpeedEntry, SplitSpeedEntry, Thread};
-use stats::speed::{boundary_lookups_needed, compute_speed, split_speed_records};
+use stats::speed::{RunLength, boundary_lookups_needed, speed_records, split_speed_records};
 use stats::stats_engine::classify_posts;
 
 pub const SPEED_RECORD_TABLE: &str = "CREATE TABLE IF NOT EXISTS speed_record (threadId UInt16, kind UInt8, \
@@ -151,12 +151,12 @@ async fn step(
         gets: if gets.is_empty() {
             Vec::new()
         } else {
-            compute_speed(batch, &progress.tail, &gets, thread, &bounds, mistake)
+            speed_records(batch, &progress.tail, &gets, thread, &bounds, mistake, RunLength::Any)
         },
         splits: if splits.is_empty() || thread.counts_per_split <= 0 {
             Vec::new()
         } else {
-            split_speed_records(batch, &progress.tail, &splits, thread, &bounds, mistake)
+            split_speed_records(batch, &progress.tail, &splits, thread, &bounds, mistake, RunLength::Any)
         },
         ids: progress
             .tail

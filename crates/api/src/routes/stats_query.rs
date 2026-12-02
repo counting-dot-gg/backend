@@ -2,7 +2,7 @@ use crate::db;
 use crate::error::{ApiError, ApiResult};
 use crate::http::{JsonBody, Reply, reply};
 use crate::query::{self, Dim, Measure, Pattern, Query, Sort};
-use crate::routes::thread::{js_i64, ms_to_us, searchable_thread_ids, strings, viewer, visible_threads};
+use crate::routes::thread::{VisibleThread, js_i64, ms_to_us, searchable_thread_ids, strings, viewer, visible_threads};
 use crate::search;
 use crate::session::MaybeUser;
 use crate::state::AppState;
@@ -32,11 +32,22 @@ pub fn routes() -> Router<AppState> {
         .route("/stats/ratios", post(ratios))
 }
 
-fn chosen_threads(visible: &[crate::routes::thread::VisibleThread], body: &JsonBody) -> Vec<i64> {
+fn has_traits(t: &VisibleThread, traits: &Value) -> bool {
+    let wants = |key: &str, has: bool| traits.get(key).and_then(Value::as_bool).is_none_or(|want| want == has);
+    wants("double", t.double) && wants("reset", t.reset)
+}
+
+fn chosen_threads(visible: &[VisibleThread], body: &JsonBody) -> Vec<i64> {
     let skipped = strings(body.get("excludeThreads"));
+    let traits = body.get("threadTraits");
     searchable_thread_ids(visible, &strings(body.get("threads")))
         .into_iter()
-        .filter(|id| !visible.iter().any(|t| t.id == *id && skipped.contains(&t.uuid)))
+        .filter(|id| {
+            visible
+                .iter()
+                .find(|t| t.id == *id)
+                .is_some_and(|t| !skipped.contains(&t.uuid) && has_traits(t, traits))
+        })
         .collect()
 }
 
@@ -362,12 +373,14 @@ const ACCURACY_SQL: &str = "SELECT authorUUID, sum(counts), sum(mistakes) FROM {
 #[derive(Clone, Copy)]
 enum Unit {
     Hour,
+    Minute,
     Micros,
 }
 
 fn bound(unit: Unit, param: &str) -> String {
     match unit {
         Unit::Hour => format!("toStartOfHour(toDateTime(intDiv({{{param}:UInt64}}, 1000000), 'America/New_York'))"),
+        Unit::Minute => format!("intDiv({{{param}:UInt64}}, 60000000)"),
         Unit::Micros => format!("{{{param}:UInt64}}"),
     }
 }
@@ -475,7 +488,7 @@ impl Grain {
                     span.on("hour", Unit::Hour),
                 )
             }
-            Self::Minute => moment_sql("bestMinute", "bestMinuteAt", 60, span),
+            Self::Minute => best_minute_sql(span),
             Self::Second => moment_sql("bestSecond", "bestSecondAt", 1, span),
         }
     }
@@ -486,8 +499,18 @@ pub(crate) fn all_time_moment_sql(seconds: bool) -> String {
     if seconds {
         moment_sql("bestSecond", "bestSecondAt", 1, &whole)
     } else {
-        moment_sql("bestMinute", "bestMinuteAt", 60, &whole)
+        best_minute_sql(&whole)
     }
+}
+
+const MINUTE_BITS: u64 = 1 << 32;
+const AUTHOR_HASH: &str = "toUInt64(cityHash64(authorUUID) % 4294967291)";
+
+fn best_minute_sql(span: &Span) -> String {
+    format!(
+        "SELECT u.a, b.best, toString(toDateTime(b.at * 60, 'America/New_York')), 0 FROM (         SELECT intDiv(k, {MINUTE_BITS}) AS h, max(c) AS best, argMax(k % {MINUTE_BITS}, (c, k)) AS at FROM (         SELECT bitOr(bitShiftLeft({AUTHOR_HASH}, 32), toUInt64(minute)) AS k, sum(counts) AS c FROM count_minute FINAL          WHERE {PEOPLE} AND counts > 0{minutes} GROUP BY k) GROUP BY h) AS b          INNER JOIN (SELECT DISTINCT {AUTHOR_HASH} AS h, authorUUID AS a FROM count_minute WHERE {PEOPLE}) AS u USING h          ORDER BY b.best DESC, u.a FORMAT TSV",
+        minutes = span.on("minute", Unit::Minute),
+    )
 }
 
 fn moment_sql(best: &str, at: &str, secs: u64, span: &Span) -> String {
@@ -507,7 +530,7 @@ fn moment_sql(best: &str, at: &str, secs: u64, span: &Span) -> String {
 
 struct Board {
     threads: Vec<i64>,
-    visible: Vec<crate::routes::thread::VisibleThread>,
+    visible: Vec<VisibleThread>,
     params: search::Params,
     span: Span,
 }
@@ -640,4 +663,41 @@ async fn ratios(State(state): State<AppState>, MaybeUser(user): MaybeUser, body:
     let payload = Arc::new(json!({ "rows": rows, "counters": named_counters(&state, &uuids).await? }));
     remember(key, payload.clone());
     Ok(reply((*payload).clone()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn thread(id: i64, double: bool, reset: bool) -> VisibleThread {
+        VisibleThread {
+            id,
+            uuid: format!("u{id}"),
+            double,
+            reset,
+            counting: true,
+            name: format!("t{id}"),
+            title: format!("T{id}"),
+            color: String::new(),
+            split: None,
+            milestone: None,
+        }
+    }
+
+    #[test]
+    fn thread_traits_narrow_the_chosen_threads() {
+        let visible = vec![thread(1, true, false), thread(2, false, true), thread(3, false, false)];
+        let pick = |body: Value| chosen_threads(&visible, &JsonBody(body));
+        assert_eq!(pick(json!({})), vec![1, 2, 3]);
+        assert_eq!(pick(json!({ "threadTraits": { "double": true } })), vec![1]);
+        assert_eq!(pick(json!({ "threadTraits": { "double": false } })), vec![2, 3]);
+        assert_eq!(
+            pick(json!({ "threadTraits": { "double": false, "reset": false } })),
+            vec![3]
+        );
+        assert_eq!(
+            pick(json!({ "threadTraits": { "reset": true }, "excludeThreads": ["u2"] })),
+            Vec::<i64>::new()
+        );
+    }
 }
