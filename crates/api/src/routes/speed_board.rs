@@ -68,6 +68,10 @@ fn record_json(row: &Value, kind: u8) -> Value {
     o
 }
 
+fn real_only(body: &JsonBody) -> bool {
+    body.get("realOnly").as_bool() == Some(true)
+}
+
 async fn marks(state: &AppState, thread: &str) -> (Vec<String>, Vec<i64>) {
     store::hgetall(state, &format!("stats:split_fake:{thread}"))
         .await
@@ -111,6 +115,7 @@ async fn speed(State(state): State<AppState>, MaybeUser(user): MaybeUser, body: 
         .lines()
         .filter_map(|l| serde_json::from_str::<Value>(l).ok())
         .map(|r| record_json(&r, kind))
+        .filter(|r| !real_only(&body) || r["isFake"] != json!(true))
         .collect();
     let sort = body
         .str("sortOrder")

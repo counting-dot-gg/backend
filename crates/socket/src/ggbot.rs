@@ -7,16 +7,32 @@ use chrono_tz::America::New_York;
 use regex::Regex;
 use sqlx::Row;
 use stats::achievements::LiveEvent;
-use std::collections::HashMap;
+use std::collections::HashSet;
 use std::sync::{Arc, LazyLock, Mutex};
-use std::time::Instant;
 
 static FIRST_COUNT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"ggbot first_count(\s+([A-Za-z0-9_]+))?").unwrap());
 static LAST_COUNT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"ggbot last_count(\s+([A-Za-z0-9_]+))?").unwrap());
 static ASK: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"ggbot ask (.+)").unwrap());
-static QUERY: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^ggbot (?:q|query)(?:\s+(.{1,120}))?$").unwrap());
-static QUERY_COOLDOWN: LazyLock<Mutex<HashMap<u32, Instant>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
-const QUERY_COOLDOWN_FOR: std::time::Duration = std::time::Duration::from_secs(10);
+static QUERY: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^ggbot (?:stats?|s|q|query)(?:\s+(.{1,120}))?$").unwrap());
+static QUERIES_IN_FLIGHT: LazyLock<Mutex<HashSet<u32>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
+const MOST_QUERIES_IN_FLIGHT: usize = 8;
+
+struct QueryRun(u32);
+
+impl Drop for QueryRun {
+    fn drop(&mut self) {
+        QUERIES_IN_FLIGHT.lock().unwrap().remove(&self.0);
+    }
+}
+
+fn start_query(thread_id: u32) -> Option<QueryRun> {
+    let mut running = QUERIES_IN_FLIGHT.lock().unwrap();
+    if running.len() >= MOST_QUERIES_IN_FLIGHT || !running.insert(thread_id) {
+        return None;
+    }
+    Some(QueryRun(thread_id))
+}
 
 const HELP: &str = "Here are my commands:
 
@@ -26,7 +42,7 @@ const HELP: &str = "Here are my commands:
 * first_count (username?) -- displays the user's first count in this thread and overall.
 * last_count (username?) -- displays the user's last count in this thread and overall.
 * random minute -- shows random minute's minute.
-* q (saved query) -- shows a live board for a saved query, e.g. ggbot q top-counters-12.
+* stats (saved query) -- shows a live board for a saved query, e.g. ggbot stats top-counters-12.
 ";
 
 pub fn spawn(app: &Arc<App>, comment: &str, counter: &Arc<Counter>, thread: &ThreadMeta) {
@@ -63,7 +79,10 @@ async fn on_comment(app: &App, comment: &str, counter: &Arc<Counter>, thread: &T
         return Ok(());
     }
     if let Some(m) = QUERY.captures(trimmed) {
-        if let Some(text) = query_post(app, thread, counter, m.get(1).map(|g| g.as_str())).await? {
+        let Some(_run) = start_query(thread.id) else {
+            return Ok(());
+        };
+        if let Some(text) = query_post(app, counter, m.get(1).map(|g| g.as_str())).await? {
             say(app, thread, text).await;
         }
         return Ok(());
@@ -271,28 +290,42 @@ fn saved_query(r: sqlx::mysql::MySqlRow) -> SavedQuery {
     }
 }
 
+const FUZZY_CANDIDATES: u32 = 2000;
+
+async fn closest_saved_query(app: &App, slug: &str) -> Option<SavedQuery> {
+    let rows = sqlx::query(&format!(
+        "SELECT p.id, p.slug, p.title, p.uses FROM {PUBLIC_FROM} WHERE {PUBLIC_WHERE}          ORDER BY p.uses DESC, p.id ASC LIMIT {FUZZY_CANDIDATES}"
+    ))
+    .fetch_all(&app.pool)
+    .await
+    .ok()?;
+    let candidates: Vec<query_preset::Candidate> = rows
+        .iter()
+        .map(|r| query_preset::Candidate {
+            id: i64::from(r.try_get::<i32, _>("id").unwrap_or_default()),
+            slug: r.try_get("slug").unwrap_or_default(),
+            uses: i64::from(r.try_get::<i32, _>("uses").unwrap_or_default()),
+        })
+        .collect();
+    let best = query_preset::closest(slug, &candidates)?;
+    rows.into_iter().nth(best).map(saved_query)
+}
+
+async fn saved_query_by_name(app: &App, slug: &str) -> Option<SavedQuery> {
+    match saved_query_by_slug(app, slug).await {
+        Some(found) => Some(found),
+        None => closest_saved_query(app, slug).await,
+    }
+}
+
 async fn find_saved_query(app: &App, raw: &str) -> Option<SavedQuery> {
     match query_preset::parse_alias(raw)? {
         Alias::Id(id) => match saved_query_by_id(app, id).await {
             Some(found) => Some(found),
-            None => saved_query_by_slug(app, &query_preset::slugify(raw)).await,
+            None => saved_query_by_name(app, &query_preset::slugify(raw)).await,
         },
-        Alias::Slug(slug) => saved_query_by_slug(app, &slug).await,
+        Alias::Slug(slug) => saved_query_by_name(app, &slug).await,
     }
-}
-
-fn cooling_down(thread_id: u32) -> bool {
-    let mut seen = QUERY_COOLDOWN.lock().unwrap();
-    let now = Instant::now();
-    if seen
-        .get(&thread_id)
-        .is_some_and(|at| now.duration_since(*at) < QUERY_COOLDOWN_FOR)
-    {
-        return true;
-    }
-    seen.retain(|_, at| now.duration_since(*at) < QUERY_COOLDOWN_FOR);
-    seen.insert(thread_id, now);
-    false
 }
 
 pub fn markdown_text(s: &str) -> String {
@@ -315,21 +348,13 @@ pub fn query_post_text(host: &str, title: &str, slug: &str, id: i64, asker: &str
     )
 }
 
-async fn query_post(
-    app: &App,
-    thread: &ThreadMeta,
-    asker: &Counter,
-    alias: Option<&str>,
-) -> anyhow::Result<Option<String>> {
+async fn query_post(app: &App, asker: &Counter, alias: Option<&str>) -> anyhow::Result<Option<String>> {
     let Some(alias) = alias.map(str::trim).filter(|a| !a.is_empty()) else {
         return Ok(Some(format!(
-            "Save a query at {}/query, then call it with ggbot q (name).",
+            "Save a query at {}/stats, then call it with ggbot stats (name).",
             app.cfg.host_url
         )));
     };
-    if cooling_down(thread.id) {
-        return Ok(None);
-    }
     let Some(found) = find_saved_query(app, alias).await else {
         return Ok(Some(format!("I don't know a saved query called \"{alias}\".")));
     };
@@ -370,6 +395,15 @@ mod tests {
     }
 
     #[test]
+    fn one_query_runs_per_thread_and_frees_when_done() {
+        let first = start_query(9001).expect("first query starts");
+        assert!(start_query(9001).is_none());
+        assert!(start_query(9002).is_some());
+        drop(first);
+        assert!(start_query(9001).is_some());
+    }
+
+    #[test]
     fn query_command_takes_an_alias() {
         assert_eq!(
             QUERY.captures("ggbot q nice-69s-4").unwrap().get(1).unwrap().as_str(),
@@ -384,8 +418,12 @@ mod tests {
                 .as_str(),
             "Top counters"
         );
+        for short in ["ggbot stats top-12", "ggbot stat top-12", "ggbot s top-12"] {
+            assert_eq!(QUERY.captures(short).unwrap().get(1).unwrap().as_str(), "top-12");
+        }
         assert!(QUERY.captures("ggbot q").unwrap().get(1).is_none());
         assert!(QUERY.captures("ggbot quiet").is_none());
+        assert!(QUERY.captures("ggbot statsy").is_none());
     }
 
     #[test]

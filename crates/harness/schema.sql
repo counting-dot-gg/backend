@@ -983,6 +983,7 @@ CREATE TABLE `users` (
   `pref_query_boards` varchar(16) NOT NULL DEFAULT 'Auto',
   `pref_post_font_size` smallint NOT NULL DEFAULT '16',
   `pref_milestones` tinyint NOT NULL DEFAULT '1',
+  `pref_columns` varchar(8000) NOT NULL DEFAULT '{}',
   PRIMARY KEY (`uuid`),
   UNIQUE KEY `IDX_ecb6461da358b6d8a4f83d611a` (`discord_id`),
   UNIQUE KEY `REL_3cb554d5a531085b9042570104` (`miscSettingsId`),

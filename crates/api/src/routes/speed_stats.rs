@@ -155,12 +155,13 @@ fn median_of(window: &VecDeque<f64>) -> f64 {
 }
 
 pub fn rolling_rates(runs: &[(i64, f64)], now_ms: i64) -> Vec<(i64, f64)> {
-    let mut dated: Vec<((i32, u32), f64)> = runs
+    let mut in_order = runs.to_vec();
+    in_order.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)));
+    let dated: Vec<((i32, u32), f64)> = in_order
         .iter()
         .filter(|(_, rate)| rate.is_finite() && *rate > 0.0)
         .filter_map(|(at, rate)| Some((month_of(*at)?, *rate)))
         .collect();
-    dated.sort_by_key(|d| d.0);
     let (Some(first), Some(last)) = (dated.first().map(|d| d.0), month_of(now_ms)) else {
         return Vec::new();
     };
@@ -709,6 +710,16 @@ mod tests {
             vec![(rolling_rates(&[(jan, 2.0)], jan)[0].0, 2.0)]
         );
         assert!(rolling_rates(&[], jan).is_empty());
+    }
+
+    #[test]
+    fn rolling_rates_keep_the_latest_runs_whatever_order_they_arrive_in() {
+        let jan = 1_767_312_000_000;
+        let runs: Vec<(i64, f64)> = (0..60).map(|i| (jan + i, if i < 10 { 1.0 } else { 9.0 })).collect();
+        let mut reversed = runs.clone();
+        reversed.reverse();
+        assert_eq!(rolling_rates(&reversed, jan), rolling_rates(&runs, jan));
+        assert_eq!(rolling_rates(&reversed, jan)[0].1, 9.0);
     }
 
     #[test]

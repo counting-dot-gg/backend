@@ -817,16 +817,64 @@ pub fn latest_counts(app: &App) -> Value {
     Value::Object(m)
 }
 
+const KEPT_SPLITS: i64 = 120;
+const SPLITS_TTL_SECS: i64 = 60 * 60 * 24 * 7;
+
 pub async fn cached_splits(app: &App, thread_uuid: &str) -> Vec<Value> {
     let mut redis = app.redis.clone();
     let raw: Vec<String> = redis::cmd("LRANGE")
         .arg(format!("thread_splits:{thread_uuid}"))
         .arg(0)
-        .arg(49)
+        .arg(KEPT_SPLITS - 1)
         .query_async(&mut redis)
         .await
         .unwrap_or_default();
     raw.iter().filter_map(|s| serde_json::from_str(s).ok()).collect()
+}
+
+const FILL_CLAIM_SECS: i64 = 300;
+
+pub fn fill_splits(app: &Arc<App>, thread_uuid: &str) {
+    let app = app.clone();
+    let uuid = thread_uuid.to_owned();
+    tokio::spawn(async move {
+        let mut redis = app.redis.clone();
+        let claimed: Option<String> = redis::cmd("SET")
+            .arg(format!("thread_splits_fill:{uuid}"))
+            .arg(1)
+            .arg("NX")
+            .arg("EX")
+            .arg(FILL_CLAIM_SECS)
+            .query_async(&mut redis)
+            .await
+            .unwrap_or(None);
+        if claimed.is_none() {
+            return;
+        }
+        let found = match app.thread_meta(&uuid) {
+            Some(t) => crate::splits::backfill(&app, &t, KEPT_SPLITS as usize).await,
+            None => Vec::new(),
+        };
+        let _: Result<(), _> = redis::cmd("DEL")
+            .arg(format!("thread_splits_fill:{uuid}"))
+            .query_async(&mut redis)
+            .await;
+        if found.is_empty() {
+            return;
+        }
+        let key = format!("thread_splits:{uuid}");
+        let held: i64 = redis::cmd("LLEN").arg(&key).query_async(&mut redis).await.unwrap_or(1);
+        if held == 0 {
+            let mut pipe = redis::pipe();
+            pipe.atomic();
+            for split in &found {
+                pipe.cmd("RPUSH").arg(&key).arg(split.to_string()).ignore();
+            }
+            pipe.cmd("EXPIRE").arg(&key).arg(SPLITS_TTL_SECS).ignore();
+            let _: Result<(), _> = pipe.query_async(&mut redis).await;
+        }
+        app.to(format!("thread_{uuid}"), "recent_splits", &found).await;
+    });
 }
 
 pub async fn cache_split(app: &App, thread_uuid: &str, split: &Value) {
@@ -841,11 +889,11 @@ pub async fn cache_split(app: &App, thread_uuid: &str, split: &Value) {
         .cmd("LTRIM")
         .arg(&key)
         .arg(0)
-        .arg(49)
+        .arg(KEPT_SPLITS - 1)
         .ignore()
         .cmd("EXPIRE")
         .arg(&key)
-        .arg(60 * 60 * 24 * 7)
+        .arg(SPLITS_TTL_SECS)
         .ignore()
         .query_async(&mut redis)
         .await;

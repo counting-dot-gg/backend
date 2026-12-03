@@ -46,7 +46,7 @@ pub struct Standing {
 pub fn standing(board: &[(String, u64)], me: &str) -> Option<Standing> {
     let i = board.iter().position(|(u, _)| u == me)?;
     Some(Standing {
-        rank: i + 1,
+        rank: 1 + board.iter().filter(|(_, c)| *c > board[i].1).count(),
         count: board[i].1,
         above: i.checked_sub(1).map(|j| board[j].clone()),
         below: board.get(i + 1).cloned(),
@@ -1460,6 +1460,19 @@ mod tests {
         assert_eq!(s.below, Some(("c".to_owned(), 10)));
         assert_eq!(standing(&board, "a").unwrap().above, None);
         assert_eq!(standing(&board, "z"), None);
+    }
+
+    #[test]
+    fn tied_counters_share_a_rank() {
+        let board = vec![
+            ("a".to_owned(), 30),
+            ("b".to_owned(), 20),
+            ("c".to_owned(), 20),
+            ("d".to_owned(), 10),
+        ];
+        assert_eq!(standing(&board, "b").unwrap().rank, 2);
+        assert_eq!(standing(&board, "c").unwrap().rank, 2);
+        assert_eq!(standing(&board, "d").unwrap().rank, 4);
     }
 
     #[test]

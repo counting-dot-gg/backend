@@ -540,7 +540,7 @@ async fn post(app: &App, s: &SocketRef, data: Value) {
     }
 }
 
-async fn watch(app: &App, s: &SocketRef, request: &Value) {
+async fn watch(app: &Arc<App>, s: &SocketRef, request: &Value) {
     let Some(name) = request.as_str().or_else(|| request["thread_name"].as_str()) else {
         return;
     };
@@ -576,7 +576,9 @@ async fn watch(app: &App, s: &SocketRef, request: &Value) {
         crate::tail::catch_up(app, s, &h, name, after).await;
     }
     let splits = features::cached_splits(app, &uuid).await;
-    if !splits.is_empty() {
+    if splits.is_empty() {
+        features::fill_splits(app, &uuid);
+    } else {
         s.emit("recent_splits", &splits).ok();
     }
     let watchers = app.io.within(room.clone()).sockets().len();

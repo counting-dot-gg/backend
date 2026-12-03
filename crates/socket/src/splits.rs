@@ -15,11 +15,87 @@ pub enum Kind {
     CountNumber { per_split: i64, per_get: i64 },
 }
 
+const NUMERIC: [&str; 13] = [
+    "main",
+    "slow",
+    "bars",
+    "parity",
+    "yoco",
+    "roulette",
+    "tslc",
+    "randomhour",
+    "randomminute",
+    "waitx",
+    "1inx",
+    "wait_2",
+    "fast_tslc",
+];
+
+pub fn rule(t: &ThreadMeta) -> Option<Kind> {
+    let vt = t.validation_type.as_str();
+    if NUMERIC.contains(&vt) {
+        return Some(Kind::Numeric);
+    }
+    if vt == "letters" {
+        return Some(Kind::Letters);
+    }
+    let (per_split, per_get) = match vt {
+        "alphanumerics" => (36, 36),
+        "base62" => (62, 62),
+        "base64" => (64, 16),
+        "coordinates" | "wave" | "incremental_odds" | "username" | "roman" | "words" => (100, 10),
+        "mayan" => (20, 20),
+        "permutations" | "factoradic" => (120, 6),
+        "dates" => (487, 3),
+        "military" | "time" => (60, 15),
+        "binary" | "hexadecimal" | "quaternary" | "octonary" => (64, 16),
+        "ternary" | "nonary" => (81, 9),
+        "quinary" => (125, 5),
+        "senary" => (108, 12),
+        "septenary" => (49, 21),
+        "no_repdigits" => (29, 29),
+        _ => (
+            t.row.get("countsPerSplit").and_then(|v| v.as_i64()).unwrap_or(0),
+            t.row.get("splitsPerGet").and_then(|v| v.as_i64()).unwrap_or(0),
+        ),
+    };
+    (per_split > 0 && per_get > 0).then_some(Kind::CountNumber { per_split, per_get })
+}
+
+fn odd_thread(t: &ThreadMeta) -> bool {
+    t.name == "odds" || t.name == "odds_double"
+}
+
+pub fn is_boundary(t: &ThreadMeta, kind: Kind, post: &Post) -> bool {
+    match kind {
+        Kind::Numeric => {
+            let c = post.raw_count.as_deref().map_or(f64::NAN, |r| parse_int(r, None));
+            c % 100.0 == 0.0 || (odd_thread(t) && c % 100.0 == 1.0)
+        }
+        Kind::Letters => post.raw_count.as_deref().is_some_and(|r| r.ends_with('A')),
+        Kind::CountNumber { per_split, .. } => post.valid_count_number.is_some_and(|n| n > 1 && n % per_split == 0),
+    }
+}
+
+fn counts_per_split(t: &ThreadMeta, kind: Kind) -> i64 {
+    match kind {
+        Kind::Numeric if odd_thread(t) => 50,
+        Kind::Numeric => 100,
+        Kind::Letters => 26,
+        Kind::CountNumber { per_split, .. } => per_split,
+    }
+}
+
 pub fn spawn(app: &Arc<App>, thread: ThreadMeta, post: Post, kind: Kind, target: Option<KPartTarget>) {
     let app = app.clone();
     tokio::spawn(async move {
         match run(&app, &thread, &post, kind).await {
-            Ok(Some(outcome)) => deliver(&app, &thread, &post, outcome, target).await,
+            Ok(Some(mut outcome)) => {
+                for split in &mut outcome.emits {
+                    add_counters(&app, &thread, split).await;
+                }
+                deliver(&app, &thread, &post, outcome, target).await
+            }
             Ok(None) => {}
             Err(e) => tracing::warn!("splits for {} in {}: {e:#}", post.uuid, thread.name),
         }
@@ -137,7 +213,47 @@ fn split_json(post: &Post, thread: &ThreadMeta, number: String, split: i64, star
         "validCountNumber": post.valid_count_number,
         "startValidCountNumber": start,
         "replay": replay_path(&thread.name, start, post.valid_count_number),
+        "at": ts(post) as i64,
     })
+}
+
+const MOST_COUNTERS: i64 = 12;
+const LONGEST_SPAN: i64 = 30_000;
+
+fn counters_range(split: &Value) -> Option<(i64, i64)> {
+    let end = split["validCountNumber"].as_i64()?;
+    let start = split["startValidCountNumber"].as_i64().unwrap_or(0);
+    Some((start.max(end - LONGEST_SPAN), end))
+}
+
+fn qualified(counts: Vec<(String, i64)>) -> Vec<String> {
+    let top = counts.iter().map(|(_, c)| *c).max().unwrap_or(0);
+    counts
+        .into_iter()
+        .filter(|(_, c)| top > 0 && *c * 4 >= top)
+        .take(MOST_COUNTERS as usize)
+        .map(|(uuid, _)| uuid)
+        .collect()
+}
+
+async fn add_counters(app: &App, t: &ThreadMeta, split: &mut Value) {
+    let Some((after, end)) = counters_range(split) else {
+        return;
+    };
+    let found: Result<Vec<(String, i64)>, _> = sqlx::query_as(
+        "SELECT authorUUID, COUNT(*) AS c FROM post WHERE threadId = ? AND isValidCount = 1 \
+         AND validCountNumber > ? AND validCountNumber <= ? \
+         GROUP BY authorUUID ORDER BY c DESC, MIN(id) ASC",
+    )
+    .bind(t.id)
+    .bind(after)
+    .bind(end)
+    .fetch_all(&app.pool)
+    .await;
+    match found {
+        Ok(counts) => split["counters"] = json!(qualified(counts)),
+        Err(e) => tracing::warn!("split counters in {}: {e:#}", t.name),
+    }
 }
 
 struct Span {
@@ -215,7 +331,7 @@ async fn run(app: &App, t: &ThreadMeta, post: &Post, kind: Kind) -> anyhow::Resu
                 return Ok(None);
             }
             let n = n as i64;
-            let odd = t.name == "odds" || t.name == "odds_double";
+            let odd = odd_thread(t);
             if n % 1000 == 0 || (odd && n % 1000 == 1) {
                 let span = if n - 1000 < 1 {
                     opening(app, t).await?
@@ -334,6 +450,52 @@ async fn run(app: &App, t: &ThreadMeta, post: &Post, kind: Kind) -> anyhow::Resu
     }
 }
 
+pub async fn backfill(app: &App, t: &ThreadMeta, keep: usize) -> Vec<Value> {
+    let Some(kind) = rule(t) else { return Vec::new() };
+    match recent(app, t, kind, keep).await {
+        Ok(found) => found,
+        Err(e) => {
+            tracing::warn!("split backfill in {}: {e:#}", t.name);
+            Vec::new()
+        }
+    }
+}
+
+fn prefilter(kind: Kind) -> String {
+    match kind {
+        Kind::Numeric => "AND (rawCount LIKE '%00' OR rawCount LIKE '%01')".to_owned(),
+        Kind::Letters => "AND rawCount LIKE '%A'".to_owned(),
+        Kind::CountNumber { per_split, .. } => format!("AND MOD(validCountNumber, {per_split}) = 0"),
+    }
+}
+
+async fn recent(app: &App, t: &ThreadMeta, kind: Kind, keep: usize) -> anyhow::Result<Vec<Value>> {
+    let top: Option<i64> =
+        sqlx::query_scalar("SELECT MAX(validCountNumber) FROM post WHERE threadId = ? AND isValidCount = 1")
+            .bind(t.id)
+            .fetch_one(&app.pool)
+            .await?;
+    let Some(top) = top else { return Ok(Vec::new()) };
+    let floor = top - (keep as i64 + 10) * counts_per_split(t, kind);
+    let sql = format!(
+        "SELECT {POST_COLS} FROM post WHERE threadId = ? AND isValidCount = 1 AND validCountNumber > ? {} ORDER BY validCountNumber ASC",
+        prefilter(kind)
+    );
+    let rows = sqlx::query(&sql).bind(t.id).bind(floor).fetch_all(&app.pool).await?;
+    let mut found = Vec::new();
+    for post in rows.iter().map(post_from_row).filter(|p| is_boundary(t, kind, p)) {
+        if let Some(outcome) = run(app, t, &post, kind).await? {
+            found.extend(outcome.emits);
+        }
+    }
+    found.reverse();
+    found.truncate(keep);
+    for split in &mut found {
+        add_counters(app, t, split).await;
+    }
+    Ok(found)
+}
+
 async fn deliver(app: &Arc<App>, t: &ThreadMeta, post: &Post, outcome: Outcome, target: Option<KPartTarget>) {
     let tj = t.to_json();
     for split in &outcome.emits {
@@ -374,6 +536,32 @@ mod tests {
     fn js_rounding_goes_up_at_half() {
         assert_eq!(js_round(2.5), 3);
         assert_eq!(js_round(-2.5), -2);
+    }
+
+    #[test]
+    fn counters_cover_the_split_but_never_an_unbounded_range() {
+        assert_eq!(
+            counters_range(&json!({ "validCountNumber": 1000, "startValidCountNumber": 900 })),
+            Some((900, 1000))
+        );
+        assert_eq!(counters_range(&json!({ "validCountNumber": 100 })), Some((0, 100)));
+        assert_eq!(
+            counters_range(&json!({ "validCountNumber": 100_000, "startValidCountNumber": null })),
+            Some((70_000, 100_000))
+        );
+        assert_eq!(counters_range(&json!({ "number": "100" })), None);
+    }
+
+    #[test]
+    fn only_counters_with_a_quarter_of_the_top_share_qualify() {
+        let counts = vec![
+            ("a".to_owned(), 60),
+            ("b".to_owned(), 25),
+            ("c".to_owned(), 15),
+            ("d".to_owned(), 14),
+        ];
+        assert_eq!(qualified(counts), vec!["a", "b", "c"]);
+        assert!(qualified(vec![]).is_empty());
     }
 
     #[test]

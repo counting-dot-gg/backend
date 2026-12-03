@@ -77,6 +77,61 @@ pub fn parse_alias(raw: &str) -> Option<Alias> {
     Some(Alias::Slug(slugify(value)))
 }
 
+pub struct Candidate {
+    pub id: i64,
+    pub slug: String,
+    pub uses: i64,
+}
+
+fn words(slug: &str) -> Vec<&str> {
+    slug.split('-').filter(|w| !w.is_empty()).collect()
+}
+
+fn edit_distance(a: &str, b: &str) -> usize {
+    let b: Vec<char> = b.chars().collect();
+    let mut row: Vec<usize> = (0..=b.len()).collect();
+    for (i, ca) in a.chars().enumerate() {
+        let mut diagonal = row[0];
+        row[0] = i + 1;
+        for (j, cb) in b.iter().enumerate() {
+            let above = row[j + 1];
+            row[j + 1] = (above + 1).min(row[j] + 1).min(diagonal + usize::from(ca != *cb));
+            diagonal = above;
+        }
+    }
+    row[b.len()]
+}
+
+fn word_matches(wanted: &str, have: &str) -> bool {
+    have.starts_with(wanted) || (wanted.chars().count() >= 4 && edit_distance(wanted, have) <= 1)
+}
+
+pub fn closest(wanted_slug: &str, candidates: &[Candidate]) -> Option<usize> {
+    let wanted = words(wanted_slug);
+    if wanted.is_empty() {
+        return None;
+    }
+    candidates
+        .iter()
+        .enumerate()
+        .filter_map(|(i, c)| {
+            let have = words(&c.slug);
+            let hits = wanted
+                .iter()
+                .filter(|w| have.iter().any(|h| word_matches(w, h)))
+                .count();
+            (hits * 2 >= wanted.len() && hits > 0).then_some((i, hits, have.len()))
+        })
+        .max_by(|a, b| {
+            let (ca, cb) = (&candidates[a.0], &candidates[b.0]);
+            a.1.cmp(&b.1)
+                .then(b.2.cmp(&a.2))
+                .then(ca.uses.cmp(&cb.uses))
+                .then(cb.id.cmp(&ca.id))
+        })
+        .map(|(i, _, _)| i)
+}
+
 pub fn path(slug: &str, id: i64) -> String {
     format!("/q/{slug}-{id}")
 }
@@ -101,5 +156,32 @@ mod tests {
         assert_eq!(parse_alias("Top Counters"), Some(Alias::Slug("top-counters".into())));
         assert_eq!(parse_alias("0"), None);
         assert_eq!(parse_alias("  "), None);
+    }
+
+    fn candidates(list: &[(i64, &str, i64)]) -> Vec<Candidate> {
+        list.iter()
+            .map(|(id, slug, uses)| Candidate {
+                id: *id,
+                slug: (*slug).into(),
+                uses: *uses,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn closest_prefers_more_matching_words_then_shorter_names_then_use() {
+        let all = candidates(&[
+            (1, "top-counters", 5),
+            (2, "top-counters-this-week", 50),
+            (3, "top-threads", 90),
+            (4, "fastest-splits", 1),
+        ]);
+        assert_eq!(closest("top-counters", &all), Some(0));
+        assert_eq!(closest("counters-week", &all), Some(1));
+        assert_eq!(closest("top", &all), Some(2));
+        assert_eq!(closest("fast", &all), Some(3));
+        assert_eq!(closest("fastets-split", &all), Some(3));
+        assert_eq!(closest("palindromes", &all), None);
+        assert_eq!(closest("", &all), None);
     }
 }

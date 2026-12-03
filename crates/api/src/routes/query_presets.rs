@@ -72,6 +72,8 @@ pub fn clean_search(raw: &str) -> String {
     }
 }
 
+const BOT_SHOWS: [&str; 5] = ["bars", "table", "lines", "area", "donut"];
+
 pub fn clean_bot(v: &Value) -> Value {
     let rows = v
         .get("rows")
@@ -82,6 +84,7 @@ pub fn clean_bot(v: &Value) -> Value {
         "rows": rows,
         "open": v.get("open").and_then(Value::as_bool).unwrap_or(false),
         "here": v.get("here").and_then(Value::as_bool).unwrap_or(true),
+        "shows": v.get("shows").and_then(Value::as_str).filter(|s| BOT_SHOWS.contains(s)).unwrap_or(BOT_SHOWS[0]),
     })
 }
 
@@ -90,7 +93,7 @@ fn preset_json(row: &sqlx::mysql::MySqlRow, owner: Option<&Value>) -> Value {
     let slug: String = row.try_get("slug").unwrap_or_default();
     let bot: Value = row
         .try_get::<sqlx::types::Json<Value>, _>("bot")
-        .map(|j| j.0)
+        .map(|j| clean_bot(&j.0))
         .unwrap_or_else(|_| clean_bot(&Value::Null));
     json!({
         "id": id,
@@ -446,12 +449,12 @@ mod tests {
     #[test]
     fn bot_settings_fall_back_to_defaults() {
         assert_eq!(
-            clean_bot(&json!({ "rows": 7, "open": "yes" })),
-            json!({ "rows": 5, "open": false, "here": true })
+            clean_bot(&json!({ "rows": 7, "open": "yes", "shows": "pie" })),
+            json!({ "rows": 5, "open": false, "here": true, "shows": "bars" })
         );
         assert_eq!(
-            clean_bot(&json!({ "rows": 10, "open": true, "here": false })),
-            json!({ "rows": 10, "open": true, "here": false })
+            clean_bot(&json!({ "rows": 10, "open": true, "here": false, "shows": "lines" })),
+            json!({ "rows": 10, "open": true, "here": false, "shows": "lines" })
         );
     }
 }

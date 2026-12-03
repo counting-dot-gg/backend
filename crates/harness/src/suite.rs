@@ -1,4 +1,4 @@
-use anyhow::{Result, bail, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use serde::Serialize;
 use serde_json::{Value, json};
 use sqlx::MySqlPool;
@@ -52,7 +52,7 @@ impl Ctx {
 
 type Case = for<'a> fn(&'a mut Ctx) -> Pin<Box<dyn Future<Output = Result<()>> + 'a>>;
 
-const THREADS: [ThreadSpec; 17] = [
+const THREADS: [ThreadSpec; 19] = [
     ThreadSpec {
         name: "main",
         allow_double_posts: false,
@@ -106,11 +106,19 @@ const THREADS: [ThreadSpec; 17] = [
         allow_double_posts: true,
     },
     ThreadSpec {
+        name: "h_ggbot_fuzzy",
+        allow_double_posts: true,
+    },
+    ThreadSpec {
         name: "h_moddel",
         allow_double_posts: true,
     },
     ThreadSpec {
         name: "h_split",
+        allow_double_posts: true,
+    },
+    ThreadSpec {
+        name: "h_refill",
         allow_double_posts: true,
     },
     ThreadSpec {
@@ -123,7 +131,7 @@ const THREADS: [ThreadSpec; 17] = [
     },
 ];
 
-const CASES: [(&str, Case); 22] = [
+const CASES: [(&str, Case); 24] = [
     ("counts_alternate_in_order", |c| Box::pin(counts_alternate_in_order(c))),
     ("wrong_count_is_rejected", |c| Box::pin(wrong_count_is_rejected(c))),
     ("double_post_is_rejected", |c| Box::pin(double_post_is_rejected(c))),
@@ -157,6 +165,9 @@ const CASES: [(&str, Case); 22] = [
         Box::pin(ggbot_answers_in_the_thread(c))
     }),
     ("ggbot_links_a_saved_query", |c| Box::pin(ggbot_links_a_saved_query(c))),
+    ("ggbot_finds_the_closest_saved_query", |c| {
+        Box::pin(ggbot_finds_the_closest_saved_query(c))
+    }),
     ("ggbot_ignores_a_hidden_query", |c| {
         Box::pin(ggbot_ignores_a_hidden_query(c))
     }),
@@ -167,6 +178,9 @@ const CASES: [(&str, Case); 22] = [
         Box::pin(chosen_shuffle_seed_pays_no_xp(c))
     }),
     ("split_lands_at_a_hundred", |c| Box::pin(split_lands_at_a_hundred(c))),
+    ("split_feed_refills_from_history", |c| {
+        Box::pin(split_feed_refills_from_history(c))
+    }),
     ("clickhouse_matches_mysql", |c| Box::pin(clickhouse_matches_mysql(c))),
     ("watch_catches_up_from_the_newest_seen", |c| {
         Box::pin(watch_catches_up_from_the_newest_seen(c))
@@ -573,7 +587,7 @@ async fn ggbot_links_a_saved_query(ctx: &mut Ctx) -> Result<()> {
     .await?;
     let id = saved.last_insert_id();
     let mut a = ctx.watching(0, "h_ggbot_q").await?;
-    a.post("h_ggbot_q", &format!("1 ggbot q harness-board-{id}"))?;
+    a.post("h_ggbot_q", &format!("1 ggbot stats harness-board-{id}"))?;
     let reply = a
         .wait_for(WAIT, |e| e.name == "post" && e.data["post"]["authorUUID"] == "[SYSTEM]")
         .await?;
@@ -582,11 +596,40 @@ async fn ggbot_links_a_saved_query(ctx: &mut Ctx) -> Result<()> {
         text.ends_with(&format!("/q/harness-board-{id}?for={owner})")),
         "bot said {text}"
     );
+    a.post("h_ggbot_q", &format!("2 ggbot stats harness-board-{id}"))?;
+    a.wait_for(WAIT, |e| e.name == "post" && e.data["post"]["authorUUID"] == "[SYSTEM]")
+        .await
+        .context("asking again straight away got no reply")?;
     let (uses,): (i32,) = sqlx::query_as("SELECT uses FROM query_preset WHERE id = ?")
         .bind(id)
         .fetch_one(&ctx.pool)
         .await?;
-    ensure!(uses == 1, "uses {uses}");
+    ensure!(uses == 2, "uses {uses}");
+    Ok(())
+}
+
+async fn ggbot_finds_the_closest_saved_query(ctx: &mut Ctx) -> Result<()> {
+    sqlx::query(cgg_core::query_preset::TABLE_SQL)
+        .execute(&ctx.pool)
+        .await?;
+    let owner = ctx.account(0).uuid.clone();
+    let saved = sqlx::query(
+        "INSERT INTO query_preset (ownerUuid, title, slug, search, bot, createdAt, updatedAt)          VALUES (?, 'Fuzzy weekly board', 'fuzzy-weekly-board', 'by=counter', '{}', 0, 0)",
+    )
+    .bind(&owner)
+    .execute(&ctx.pool)
+    .await?;
+    let id = saved.last_insert_id();
+    let mut a = ctx.watching(0, "h_ggbot_fuzzy").await?;
+    a.post("h_ggbot_fuzzy", "1 ggbot q fuzy weekly")?;
+    let reply = a
+        .wait_for(WAIT, |e| e.name == "post" && e.data["post"]["authorUUID"] == "[SYSTEM]")
+        .await?;
+    let text = reply.data["post"]["rawText"].as_str().unwrap_or_default();
+    ensure!(
+        text.ends_with(&format!("/q/fuzzy-weekly-board-{id}?for={owner})")),
+        "bot said {text}"
+    );
     Ok(())
 }
 
@@ -739,6 +782,36 @@ async fn clickhouse_matches_mysql(ctx: &mut Ctx) -> Result<()> {
     clickhouse_agrees(ctx, &ch, 7, "after ClickHouse lost everything").await
 }
 
+async fn split_feed_refills_from_history(ctx: &mut Ctx) -> Result<()> {
+    let mut a = ctx.watching(0, "h_refill").await?;
+    for n in 1..=100 {
+        a.post("h_refill", &n.to_string())?;
+        a.own_post(&n.to_string(), WAIT).await?;
+        tokio::time::sleep(Duration::from_millis(45)).await;
+    }
+    a.wait_for(WAIT, |e| e.name == "split").await.context("live split")?;
+    let client = redis::Client::open(ctx.target.redis_url.as_str())?;
+    let mut r = client.get_multiplexed_async_connection().await?;
+    let keys: Vec<String> = redis::cmd("KEYS").arg("thread_splits:*").query_async(&mut r).await?;
+    for key in keys {
+        redis::cmd("DEL").arg(key).query_async::<_, ()>(&mut r).await?;
+    }
+    let mut b = ctx.watching(1, "h_refill").await?;
+    let feed = b
+        .wait_for(WAIT, |e| e.name == "recent_splits")
+        .await
+        .context("refilled feed")?;
+    let first = &feed.data[0];
+    ensure!(first["number"] == "100", "refilled feed was {}", feed.data);
+    let me = ctx.account(0).uuid.clone();
+    ensure!(
+        first["counters"] == json!([me]),
+        "refilled counters were {}",
+        first["counters"]
+    );
+    Ok(())
+}
+
 async fn split_lands_at_a_hundred(ctx: &mut Ctx) -> Result<()> {
     let mut a = ctx.watching(0, "h_split").await?;
     for n in 1..=100 {
@@ -749,6 +822,17 @@ async fn split_lands_at_a_hundred(ctx: &mut Ctx) -> Result<()> {
     let split = a.wait_for(WAIT, |e| e.name == "split").await?;
     ensure!(split.data["number"] == "100", "split was {}", split.data);
     ensure!(split.data["validCountNumber"] == 100, "split was {}", split.data);
+    let me = ctx.account(0).uuid.clone();
+    ensure!(
+        split.data["counters"] == json!([me]),
+        "split counters were {}",
+        split.data["counters"]
+    );
+    ensure!(
+        split.data["at"].as_i64().is_some_and(|at| at > 0),
+        "split had no finish time: {}",
+        split.data
+    );
     Ok(())
 }
 
