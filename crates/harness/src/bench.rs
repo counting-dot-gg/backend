@@ -33,6 +33,8 @@ pub async fn round(bin: &Path, target: &Target, workdir: &Path, load: Load) -> R
         .map(|n| ThreadSpec {
             name: n,
             allow_double_posts: true,
+            per_get: None,
+            reset_on_mistakes: false,
         })
         .collect();
     let accounts = seed(&pool, target, &specs, names.len() + load.watchers).await?;

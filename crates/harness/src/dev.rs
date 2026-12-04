@@ -12,10 +12,14 @@ const THREADS: [ThreadSpec; 2] = [
     ThreadSpec {
         name: "main",
         allow_double_posts: false,
+        per_get: None,
+        reset_on_mistakes: false,
     },
     ThreadSpec {
         name: "double_counting",
         allow_double_posts: true,
+        per_get: None,
+        reset_on_mistakes: false,
     },
 ];
 

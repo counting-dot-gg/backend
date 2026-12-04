@@ -1158,6 +1158,172 @@ async fn rank_history(
         .collect())
 }
 
+const PARTNER_TABLE_ROWS: u32 = 25;
+
+pub struct PartnerRow {
+    pub id: i64,
+    pub count: u64,
+    pub days: u64,
+    pub last: String,
+}
+
+async fn partner_table(
+    http: &reqwest::Client,
+    cfg: &PostSearch,
+    threads: &[i64],
+    me: i64,
+    excluded: &[i64],
+) -> anyhow::Result<Vec<PartnerRow>> {
+    let params: Params = vec![
+        ("param_threads", number_array(threads)),
+        ("param_me", me.to_string()),
+        ("param_xids", number_array(excluded)),
+    ];
+    let sql = format!(
+        "SELECT p, sum(n) AS c, uniqExact(day), max(day) FROM (SELECT partnerId AS p, n, day, threadId FROM partner_day FINAL          WHERE authorId = {{me:UInt32}} UNION ALL SELECT authorId AS p, n, day, threadId FROM partner_day FINAL          WHERE partnerId = {{me:UInt32}}) WHERE p != {{me:UInt32}} AND p NOT IN {{xids:Array(UInt32)}}          AND threadId IN {{threads:Array(UInt16)}} GROUP BY p ORDER BY c DESC LIMIT {PARTNER_TABLE_ROWS} FORMAT TSV"
+    );
+    Ok(tsv(&run(http, cfg, sql, &params).await?)
+        .into_iter()
+        .filter_map(|r| {
+            Some(PartnerRow {
+                id: r.first()?.parse().ok()?,
+                count: r.get(1)?.parse().ok()?,
+                days: r.get(2)?.parse().ok()?,
+                last: r.get(3)?.to_string(),
+            })
+        })
+        .collect())
+}
+
+async fn speed_together(
+    http: &reqwest::Client,
+    cfg: &PostSearch,
+    threads: &[i64],
+    me: &str,
+    partners: &[String],
+    marks: (Vec<String>, Vec<i64>),
+) -> anyhow::Result<HashMap<(u8, String), f64>> {
+    use crate::routes::speed_board::{EFFECTIVE_FAKE, GET, SPLIT};
+    let params: Params = vec![
+        ("param_threads", number_array(threads)),
+        ("param_me", me.to_owned()),
+        ("param_partners", string_array(partners)),
+        ("param_mkeys", string_array(&marks.0)),
+        ("param_mvals", number_array(&marks.1)),
+    ];
+    let sql = format!(
+        "SELECT kind, q, min(timeUs) / 1000 FROM speed_record FINAL ARRAY JOIN qualified AS q          WHERE threadId IN {{threads:Array(UInt16)}} AND kind IN ({GET}, {SPLIT}) AND has(qualified, {{me:String}})          AND q IN {{partners:Array(String)}} AND (kind = {GET} OR {EFFECTIVE_FAKE} = 0) GROUP BY kind, q FORMAT TSV"
+    );
+    Ok(tsv(&run(http, cfg, sql, &params).await?)
+        .into_iter()
+        .filter_map(|r| {
+            Some((
+                (r.first()?.parse().ok()?, r.get(1)?.to_string()),
+                r.get(2)?.parse().ok()?,
+            ))
+        })
+        .collect())
+}
+
+const MILESTONE_COLUMNS: [&str; 4] = ["gets", "assists", "palindromes", "repdigits"];
+
+async fn daily_history(http: &reqwest::Client, cfg: &PostSearch, b: &Base, me: &str) -> anyhow::Result<Vec<Value>> {
+    let mut params = b.params.clone();
+    params.push(("param_me", me.to_owned()));
+    let sql = format!(
+        "SELECT toString(toDate(hour)) AS d, sum(counts), sum(mistakes) FROM {LIVE_HOURS}          WHERE {ROLLUP_WHERE} AND authorUUID = {{me:String}} GROUP BY d HAVING sum(posts) > 0 ORDER BY d FORMAT TSV"
+    );
+    Ok(tsv(&run(http, cfg, sql, &params).await?)
+        .into_iter()
+        .filter_map(|r| {
+            Some(json!([
+                r.first()?,
+                r.get(1)?.parse::<u64>().ok()?,
+                r.get(2)?.parse::<u64>().ok()?
+            ]))
+        })
+        .collect())
+}
+
+async fn milestone_history(
+    http: &reqwest::Client,
+    cfg: &PostSearch,
+    b: &Base,
+    me: &str,
+    milestones: &[crate::query::Milestone],
+) -> anyhow::Result<(Vec<Value>, Vec<u64>, Vec<u64>)> {
+    let mut params = b.params.clone();
+    params.push(("param_me", me.to_owned()));
+    params.push(("param_today", today().to_string()));
+    let table = crate::query::live_milestone_table(&MILESTONE_COLUMNS, milestones);
+    let sums = MILESTONE_COLUMNS.map(|c| format!("sum({c})")).join(", ");
+    let monthly = format!(
+        "SELECT toString(toStartOfMonth(hour)) AS m, {sums} FROM {table}          WHERE {ROLLUP_WHERE} AND authorUUID = {{me:String}} GROUP BY m ORDER BY m FORMAT TSV"
+    );
+    let totals = MILESTONE_COLUMNS.map(|c| format!("sum({c}) AS {c}")).join(", ");
+    let ranks = MILESTONE_COLUMNS
+        .map(|c| format!("1 + countIf({c} > (SELECT {c} FROM t WHERE u = {{me:String}}))"))
+        .join(", ");
+    let ranked = format!(
+        "WITH t AS (SELECT authorUUID AS u, {totals} FROM {table} WHERE {ROLLUP_WHERE} GROUP BY u)          SELECT {ranks} FROM t FORMAT TSV"
+    );
+    let todays = format!(
+        "SELECT {sums} FROM {table} WHERE {ROLLUP_WHERE} AND authorUUID = {{me:String}} \n         AND toDate(hour) = {{today:Date}} FORMAT TSV"
+    );
+    let (monthly, ranked, todays) = tokio::try_join!(
+        run(http, cfg, monthly, &params),
+        run(http, cfg, ranked, &params),
+        run(http, cfg, todays, &params)
+    )?;
+    let months = tsv(&monthly)
+        .into_iter()
+        .filter_map(|r| {
+            let n = |i: usize| r.get(i).and_then(|v| v.parse::<u64>().ok());
+            Some(json!([r.first()?, n(1)?, n(2)?, n(3)?, n(4)?]))
+        })
+        .collect();
+    let ranks = tsv(&ranked)
+        .first()
+        .map(|r| r.iter().filter_map(|v| v.parse().ok()).collect())
+        .unwrap_or_default();
+    let today_hits = tsv(&todays)
+        .first()
+        .map(|r| r.iter().filter_map(|v| v.parse().ok()).collect())
+        .unwrap_or_default();
+    Ok((months, ranks, today_hits))
+}
+
+async fn pb_history(
+    http: &reqwest::Client,
+    cfg: &PostSearch,
+    threads: &[i64],
+    me: &str,
+    marks: (Vec<String>, Vec<i64>),
+) -> anyhow::Result<Vec<(u8, i64, f64, String, String)>> {
+    use crate::routes::speed_board::{EFFECTIVE_FAKE, GET, SPLIT};
+    let params: Params = vec![
+        ("param_threads", number_array(threads)),
+        ("param_me", me.to_owned()),
+        ("param_mkeys", string_array(&marks.0)),
+        ("param_mvals", number_array(&marks.1)),
+    ];
+    let sql = format!(
+        "SELECT kind, endMs, timeUs / 1000, startUuid, endUuid FROM (SELECT kind, endMs, timeUs, startUuid, endUuid,          row_number() OVER w AS rn, min(timeUs) OVER (w ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING) AS before          FROM speed_record FINAL WHERE threadId IN {{threads:Array(UInt16)}} AND kind IN ({GET}, {SPLIT})          AND has(qualified, {{me:String}}) AND (kind = {GET} OR {EFFECTIVE_FAKE} = 0)          WINDOW w AS (PARTITION BY kind ORDER BY endMs, endId)) WHERE rn = 1 OR timeUs < before          ORDER BY kind, endMs FORMAT TSV"
+    );
+    Ok(tsv(&run(http, cfg, sql, &params).await?)
+        .into_iter()
+        .filter_map(|r| {
+            Some((
+                r.first()?.parse().ok()?,
+                r.get(1)?.parse().ok()?,
+                r.get(2)?.parse().ok()?,
+                r.get(3)?.to_string(),
+                r.get(4)?.to_string(),
+            ))
+        })
+        .collect())
+}
+
 async fn partner_history(
     http: &reqwest::Client,
     cfg: &PostSearch,
@@ -1328,6 +1494,79 @@ async fn detail(State(state): State<AppState>, MaybeUser(user): MaybeUser, body:
             let grain = grain.ok_or_else(|| ApiError::bad_request("grain is required."))?;
             let rows = rank_history(http, &cfg, &b, grain, &me).await.map_err(failed)?;
             json!({ "rows": rows.iter().map(|(k, r, c)| json!([k, r, c])).collect::<Vec<_>>() })
+        }
+        "history" => {
+            let milestones: Vec<crate::query::Milestone> = visible
+                .iter()
+                .filter(|t| threads.contains(&t.id))
+                .filter_map(|t| t.milestone)
+                .collect();
+            let marks = match visible
+                .iter()
+                .filter(|t| threads.contains(&t.id))
+                .collect::<Vec<_>>()
+                .as_slice()
+            {
+                [only] => crate::routes::speed_board::marks(&state, &only.name).await,
+                _ => (Vec::new(), Vec::new()),
+            };
+            let (days, (months, ranks, today_hits), pbs) = tokio::try_join!(
+                daily_history(http, &cfg, &b, &me),
+                milestone_history(http, &cfg, &b, &me, &milestones),
+                pb_history(http, &cfg, &threads, &me, marks),
+            )
+            .map_err(failed)?;
+            let pb = |kind: u8| {
+                pbs.iter()
+                    .filter(|p| p.0 == kind)
+                    .map(|(_, at, ms, start, end)| json!([at, ms, start, end]))
+                    .collect::<Vec<_>>()
+            };
+            json!({
+                "days": days,
+                "milestones": { "months": months, "ranks": ranks, "today": today_hits },
+                "splitPbs": pb(crate::routes::speed_board::SPLIT),
+                "getPbs": pb(crate::routes::speed_board::GET),
+            })
+        }
+        "partners" => {
+            let ids = ids_for(&state, std::slice::from_ref(&me)).await?;
+            let Some(me_id) = ids.first().copied() else {
+                return Ok(reply(json!({ "rows": [], "counters": [] })));
+            };
+            let excluded_ids = ids_for(&state, &excluded).await?;
+            let rows = partner_table(http, &cfg, &threads, me_id, &excluded_ids)
+                .await
+                .map_err(failed)?;
+            let uuid_of = uuids_by_id(&state, &rows.iter().map(|r| r.id).collect::<Vec<_>>()).await?;
+            let uuids: Vec<String> = rows.iter().filter_map(|r| uuid_of.get(&r.id).cloned()).collect();
+            let marks = match visible
+                .iter()
+                .filter(|t| threads.contains(&t.id))
+                .collect::<Vec<_>>()
+                .as_slice()
+            {
+                [only] => crate::routes::speed_board::marks(&state, &only.name).await,
+                _ => (Vec::new(), Vec::new()),
+            };
+            let speed = speed_together(http, &cfg, &threads, &me, &uuids, marks)
+                .await
+                .map_err(failed)?;
+            let time = |kind: u8, u: &str| speed.get(&(kind, u.to_owned())).copied();
+            json!({
+                "rows": rows
+                    .iter()
+                    .filter_map(|r| {
+                        let u = uuid_of.get(&r.id)?;
+                        Some(json!({
+                            "uuid": u, "count": r.count, "days": r.days, "last": r.last,
+                            "splitMs": time(crate::routes::speed_board::SPLIT, u),
+                            "getMs": time(crate::routes::speed_board::GET, u),
+                        }))
+                    })
+                    .collect::<Vec<_>>(),
+                "counters": db::find_counters(&state, &uuids).await?,
+            })
         }
         "partner" => {
             let partner = partner.ok_or_else(|| ApiError::bad_request("partner is required."))?;

@@ -40,6 +40,7 @@ async fn on_post(app: &Arc<App>, post: &Post, origin: &Origin) {
     let mut emit_total_counts = None;
     let mut milestones: Vec<(String, String, String, Value)> = Vec::new();
     let mut daily_count = None;
+    let mut daily_hits = None;
     {
         let mut d = app.daily.lock();
         d.last_updated = Some(post.uuid.clone());
@@ -69,8 +70,17 @@ async fn on_post(app: &Arc<App>, post: &Post, origin: &Origin) {
                 ));
             }
         }
+        if post.is_count && !post.is_valid_count && !post.is_deleted {
+            d.add_mistake(&thread.uuid, &counter);
+        }
         if post.is_valid_count {
-            daily_count = Some(d.add_count(&thread.uuid, &counter));
+            let hits = post_codec::milestone::hits(
+                &crate::daily::shape_of(&thread),
+                post.raw_count.as_deref().unwrap_or(""),
+                post.valid_count_number,
+            );
+            daily_count = Some(d.add_count(&thread.uuid, &counter, hits, uuid_ms(&post.uuid)));
+            daily_hits = Some(hits);
             if let Some(tc) = d.total_counts.filter(|t| *t != 0) {
                 let tc = tc + 1;
                 d.total_counts = Some(tc);
@@ -165,6 +175,21 @@ async fn on_post(app: &Arc<App>, post: &Post, origin: &Origin) {
         if let Some(xp) = xp_for(post, &thread) {
             app.add_xp(&counter.uuid, xp).await;
         }
+    }
+
+    if let Some(h) = daily_hits.filter(|h| h.get || h.assist || h.palindrome || h.repdigit) {
+        app.to(
+            format!("thread_{}", thread.uuid),
+            "dailyHits",
+            &json!({
+                "counter": counter.uuid,
+                "gets": i64::from(h.get),
+                "assists": i64::from(h.assist),
+                "palindromes": i64::from(h.palindrome),
+                "repdigits": i64::from(h.repdigit),
+            }),
+        )
+        .await;
     }
 
     let msg = json!({

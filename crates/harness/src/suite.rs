@@ -52,86 +52,130 @@ impl Ctx {
 
 type Case = for<'a> fn(&'a mut Ctx) -> Pin<Box<dyn Future<Output = Result<()>> + 'a>>;
 
-const THREADS: [ThreadSpec; 19] = [
+const THREADS: [ThreadSpec; 20] = [
     ThreadSpec {
         name: "main",
         allow_double_posts: false,
+        per_get: None,
+        reset_on_mistakes: false,
     },
     ThreadSpec {
         name: "h_order",
         allow_double_posts: false,
+        per_get: None,
+        reset_on_mistakes: false,
     },
     ThreadSpec {
         name: "h_mistake",
         allow_double_posts: false,
+        per_get: None,
+        reset_on_mistakes: false,
     },
     ThreadSpec {
         name: "h_double",
         allow_double_posts: false,
+        per_get: None,
+        reset_on_mistakes: false,
     },
     ThreadSpec {
         name: "h_rapid",
         allow_double_posts: true,
+        per_get: None,
+        reset_on_mistakes: false,
     },
     ThreadSpec {
         name: "h_anon",
         allow_double_posts: true,
+        per_get: None,
+        reset_on_mistakes: false,
     },
     ThreadSpec {
         name: "h_react",
         allow_double_posts: true,
+        per_get: None,
+        reset_on_mistakes: false,
     },
     ThreadSpec {
         name: "h_origin",
         allow_double_posts: true,
+        per_get: None,
+        reset_on_mistakes: false,
     },
     ThreadSpec {
         name: "h_expired",
         allow_double_posts: true,
+        per_get: None,
+        reset_on_mistakes: false,
     },
     ThreadSpec {
         name: "h_restart",
         allow_double_posts: true,
+        per_get: None,
+        reset_on_mistakes: false,
     },
     ThreadSpec {
         name: "h_ggbot",
         allow_double_posts: true,
+        per_get: None,
+        reset_on_mistakes: false,
     },
     ThreadSpec {
         name: "h_ggbot_q",
         allow_double_posts: true,
+        per_get: None,
+        reset_on_mistakes: false,
     },
     ThreadSpec {
         name: "h_ggbot_hidden",
         allow_double_posts: true,
+        per_get: None,
+        reset_on_mistakes: false,
     },
     ThreadSpec {
         name: "h_ggbot_fuzzy",
         allow_double_posts: true,
+        per_get: None,
+        reset_on_mistakes: false,
     },
     ThreadSpec {
         name: "h_moddel",
         allow_double_posts: true,
+        per_get: None,
+        reset_on_mistakes: false,
     },
     ThreadSpec {
         name: "h_split",
         allow_double_posts: true,
+        per_get: None,
+        reset_on_mistakes: false,
     },
     ThreadSpec {
         name: "h_refill",
         allow_double_posts: true,
+        per_get: None,
+        reset_on_mistakes: false,
     },
     ThreadSpec {
         name: "h_clickhouse",
         allow_double_posts: true,
+        per_get: None,
+        reset_on_mistakes: false,
+    },
+    ThreadSpec {
+        name: "h_daily",
+        allow_double_posts: true,
+        per_get: Some((5, 2)),
+        reset_on_mistakes: true,
     },
     ThreadSpec {
         name: "h_catchup",
         allow_double_posts: true,
+        per_get: None,
+        reset_on_mistakes: false,
     },
 ];
 
-const CASES: [(&str, Case); 24] = [
+const CASES: [(&str, Case); 25] = [
     ("counts_alternate_in_order", |c| Box::pin(counts_alternate_in_order(c))),
     ("wrong_count_is_rejected", |c| Box::pin(wrong_count_is_rejected(c))),
     ("double_post_is_rejected", |c| Box::pin(double_post_is_rejected(c))),
@@ -184,6 +228,9 @@ const CASES: [(&str, Case); 24] = [
     ("clickhouse_matches_mysql", |c| Box::pin(clickhouse_matches_mysql(c))),
     ("watch_catches_up_from_the_newest_seen", |c| {
         Box::pin(watch_catches_up_from_the_newest_seen(c))
+    }),
+    ("daily_board_tallies_milestones", |c| {
+        Box::pin(daily_board_tallies_milestones(c))
     }),
     ("rob_reveals_nothing_to_watchers", |c| {
         Box::pin(rob_reveals_nothing_to_watchers(c))
@@ -833,6 +880,59 @@ async fn split_lands_at_a_hundred(ctx: &mut Ctx) -> Result<()> {
         "split had no finish time: {}",
         split.data
     );
+    Ok(())
+}
+
+async fn own_daily_entry(ctx: &mut Ctx) -> Result<Value> {
+    let mut a = ctx.watching(0, "h_daily").await?;
+    let board = a.wait_for(WAIT, |e| e.name == "dailyHOC").await?;
+    let me = ctx.account(0).uuid.clone();
+    Ok(board.data[&me].clone())
+}
+
+async fn daily_board_tallies_milestones(ctx: &mut Ctx) -> Result<()> {
+    let mut a = ctx.watching(0, "h_daily").await?;
+    let mut w = ctx.watching(1, "h_daily").await?;
+    for n in 1..=12i64 {
+        let seen = post_and_see(&mut a, "h_daily", &n.to_string()).await?;
+        ensure!(seen == (true, Some(n)), "count {n} came back as {seen:?}");
+    }
+    let mut live = [0i64; 4];
+    while let Ok(e) = w.wait_for(Duration::from_secs(2), |e| e.name == "dailyHits").await {
+        for (i, k) in ["gets", "assists", "palindromes", "repdigits"].into_iter().enumerate() {
+            live[i] += e.data[k].as_i64().unwrap_or(0);
+        }
+    }
+    ensure!(live == [1, 1, 10, 10], "live hits added up to {live:?}");
+    drop(a);
+    drop(w);
+    let want = json!({ "counts": 12, "gets": 1, "assists": 1, "palindromes": 10, "repdigits": 10 });
+    let check = |e: &Value, when: &str| -> Result<()> {
+        for k in ["counts", "gets", "assists", "palindromes", "repdigits"] {
+            ensure!(e[k] == want[k], "{when}: {k} was {} in {e}", e[k]);
+        }
+        let (hour, best) = (e["hour"].as_i64().unwrap_or(0), e["bestHour"].as_i64().unwrap_or(0));
+        ensure!(
+            hour > 0 && hour + best == 12,
+            "{when}: hour {hour} and best hour {best} in {e}"
+        );
+        Ok(())
+    };
+    let e = own_daily_entry(ctx).await?;
+    check(&e, "live")?;
+    ensure!(e["mistakes"].is_null(), "mistakes before any: {e}");
+    ctx.socket.kill_and_restart().await?;
+    check(&own_daily_entry(ctx).await?, "after a restart")?;
+    let mut a = ctx.watching(0, "h_daily").await?;
+    let seen = post_and_see(&mut a, "h_daily", "99").await?;
+    ensure!(!seen.0, "the mistake 99 was accepted");
+    drop(a);
+    let e = own_daily_entry(ctx).await?;
+    check(&e, "after a reset")?;
+    ensure!(e["mistakes"] == 1, "live mistakes after 99: {e}");
+    ctx.socket.kill_and_restart().await?;
+    let e = own_daily_entry(ctx).await?;
+    ensure!(e["mistakes"] == 1, "mistakes after a restart: {e}");
     Ok(())
 }
 

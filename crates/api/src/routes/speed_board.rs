@@ -11,15 +11,15 @@ use axum::http::StatusCode;
 use axum::routing::post;
 use serde_json::{Value, json};
 
-const GET: u8 = 1;
-const SPLIT: u8 = 2;
+pub(crate) const GET: u8 = 1;
+pub(crate) const SPLIT: u8 = 2;
 const SPLITS_KEPT_PER_COUNTER: usize = 100;
 
 pub fn routes() -> Router<AppState> {
     Router::new().route("/stats/speed", post(speed))
 }
 
-const EFFECTIVE_FAKE: &str = "transform(concat(toString(startNumber), ':', toString(endNumber)), \
+pub(crate) const EFFECTIVE_FAKE: &str = "transform(concat(toString(startNumber), ':', toString(endNumber)), \
      {mkeys:Array(String)}, {mvals:Array(UInt8)}, fake)";
 
 fn records_sql(kind: u8, range: &str) -> String {
@@ -68,11 +68,28 @@ fn record_json(row: &Value, kind: u8) -> Value {
     o
 }
 
-fn real_only(body: &JsonBody) -> bool {
-    body.get("realOnly").as_bool() == Some(true)
+fn by_anyone_allowed(record: &Value, banned: &[String]) -> bool {
+    let counters = record["qualifiedCounters"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    counters.is_empty()
+        || counters
+            .iter()
+            .any(|u| u.as_str().is_some_and(|u| !banned.iter().any(|b| b == u)))
 }
 
-async fn marks(state: &AppState, thread: &str) -> (Vec<String>, Vec<i64>) {
+fn wanted_fake(body: &JsonBody) -> Option<bool> {
+    if body.get("fakeOnly").as_bool() == Some(true) {
+        Some(true)
+    } else if body.get("realOnly").as_bool() == Some(true) {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+pub(crate) async fn marks(state: &AppState, thread: &str) -> (Vec<String>, Vec<i64>) {
     store::hgetall(state, &format!("stats:split_fake:{thread}"))
         .await
         .into_iter()
@@ -111,11 +128,13 @@ async fn speed(State(state): State<AppState>, MaybeUser(user): MaybeUser, body: 
             tracing::warn!("speed records: {e:#}");
             ApiError::bare(StatusCode::SERVICE_UNAVAILABLE)
         })?;
+    let banned = crate::routes::stats_query::banned(&state).await?;
     let records: Vec<Value> = text
         .lines()
         .filter_map(|l| serde_json::from_str::<Value>(l).ok())
         .map(|r| record_json(&r, kind))
-        .filter(|r| !real_only(&body) || r["isFake"] != json!(true))
+        .filter(|r| wanted_fake(&body).is_none_or(|fake| (r["isFake"] == json!(true)) == fake))
+        .filter(|r| by_anyone_allowed(r, &banned))
         .collect();
     let sort = body
         .str("sortOrder")
@@ -162,6 +181,27 @@ pub(crate) async fn split_qualified(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fake_filter_reads_fake_only_before_real_only() {
+        let body = |v: Value| JsonBody(v);
+        assert_eq!(
+            wanted_fake(&body(json!({ "fakeOnly": true, "realOnly": true }))),
+            Some(true)
+        );
+        assert_eq!(wanted_fake(&body(json!({ "realOnly": true }))), Some(false));
+        assert_eq!(wanted_fake(&body(json!({}))), None);
+    }
+
+    #[test]
+    fn splits_by_banned_counters_alone_are_dropped() {
+        let banned = vec!["b".to_owned()];
+        let with = |q: Value| json!({ "qualifiedCounters": q });
+        assert!(!by_anyone_allowed(&with(json!(["b"])), &banned));
+        assert!(by_anyone_allowed(&with(json!(["b", "a"])), &banned));
+        assert!(by_anyone_allowed(&with(json!(["a"])), &banned));
+        assert!(by_anyone_allowed(&with(json!([])), &banned));
+    }
 
     #[test]
     fn splits_keep_each_counters_hundred_best_and_gets_keep_all() {

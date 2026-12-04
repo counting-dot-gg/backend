@@ -159,6 +159,9 @@ async fn main() -> Result<()> {
             redis_url: cfg.redis_url.clone(),
         }
     });
+    if clickhouse_sink.is_none() {
+        tracing::warn!("clickhouse: CLICKHOUSE_URL is not set, posts are not mirrored");
+    }
 
     let threads = db::load_threads(&pool).await?;
     let metrics = Arc::new(metrics::Metrics::default());

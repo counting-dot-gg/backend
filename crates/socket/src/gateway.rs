@@ -587,13 +587,13 @@ async fn watch(app: &Arc<App>, s: &SocketRef, request: &Value) {
     if let Some((post, c)) = last {
         s.emit("lastCount", &json!({ "lastCount": &*post, "lastCounter": &c.json }))
             .ok();
-        let hoc = {
-            let d = app.daily.lock();
-            d.threads.contains_key(&uuid).then(|| d.hoc(&uuid))
-        };
-        if let Some(hoc) = hoc {
-            s.emit("dailyHOC", &hoc).ok();
-        }
+    }
+    let hoc = {
+        let d = app.daily.lock();
+        d.threads.contains_key(&uuid).then(|| d.hoc(&uuid))
+    };
+    if let Some(hoc) = hoc {
+        s.emit("dailyHOC", &hoc).ok();
     }
     if roulette {
         let cs = app.counters_of(&post_bans).await;

@@ -760,6 +760,19 @@ fn live_milestones(column: &str, milestones: &[Milestone]) -> String {
     )
 }
 
+pub fn live_milestone_table(columns: &[&str], milestones: &[Milestone]) -> String {
+    let rolled = columns.join(", ");
+    let tail: Vec<String> = columns
+        .iter()
+        .map(|c| format!("toUInt32({}) AS {c}", tail_milestones(c, milestones)))
+        .collect();
+    format!(
+        "(SELECT hour, threadId, authorId, authorUUID, {rolled} FROM milestone_hour FINAL WHERE hour < {MILESTONE_CUTOFF}          UNION ALL SELECT toStartOfHour(toDateTime(intDiv(tsUs, 1000000), 'America/New_York')) AS hour, threadId, authorId,          any(authorUUID) AS authorUUID, {} FROM post WHERE bitAnd(flags, {}) = 0          AND tsUs >= toUInt64(toUnixTimestamp({MILESTONE_CUTOFF})) * 1000000 GROUP BY hour, threadId, authorId)",
+        tail.join(", "),
+        Flag::Deleted.bit(),
+    )
+}
+
 pub fn uses_rollup(q: &Query) -> bool {
     rollup_measure(q.measure).is_some()
         && q.min.is_none()

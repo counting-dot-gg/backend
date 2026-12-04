@@ -1490,6 +1490,89 @@ pub async fn backfill_command(cfg: ClickhouseConfig, pool: MySqlPool) -> Result<
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    #[ignore = "needs MILESTONE_CHECK_URL pointing at a ClickHouse database with posts"]
+    async fn milestone_rules_match_clickhouse() {
+        use post_codec::milestone::{
+            Shape, hits, lands_on_get, milestone_number, palindrome, repdigit, typed_text, valid_count,
+        };
+        let url = std::env::var("MILESTONE_CHECK_URL").unwrap();
+        let shapes = [
+            Shape {
+                get_size: 1000,
+                offset: 0,
+                reset: false,
+            },
+            Shape {
+                get_size: 100,
+                offset: 50,
+                reset: false,
+            },
+            Shape {
+                get_size: 1000,
+                offset: 0,
+                reset: true,
+            },
+            Shape {
+                get_size: 0,
+                offset: 0,
+                reset: false,
+            },
+        ];
+        let mut cols = vec![format!("base64Encode({})", typed_text()), "validCountNumber".to_owned()];
+        for s in &shapes {
+            let n = milestone_number(s.reset);
+            cols.push(format!(
+                "toUInt8(ifNull({}, 0))",
+                lands_on_get(&n, 0, s.get_size, s.offset)
+            ));
+            cols.push(format!(
+                "toUInt8(ifNull({}, 0))",
+                lands_on_get(&n, 1, s.get_size, s.offset)
+            ));
+        }
+        cols.push(format!("toUInt8({})", palindrome()));
+        cols.push(format!("toUInt8({})", repdigit()));
+        let sql = format!(
+            "SELECT {} FROM post WHERE {} AND (cityHash64(id) % 100 = 0 OR id IN (SELECT any(id) FROM post GROUP BY {})) FORMAT TSV",
+            cols.join(", "),
+            valid_count(),
+            typed_text()
+        );
+        let body = reqwest::Client::new()
+            .post(&url)
+            .body(sql)
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        let mut rows = 0;
+        for line in body.lines() {
+            let f: Vec<&str> = line.split('\t').collect();
+            assert!(f.len() == 12, "unexpected row {line}");
+            let typed =
+                String::from_utf8(base64::Engine::decode(&base64::engine::general_purpose::STANDARD, f[0]).unwrap())
+                    .unwrap();
+            let vcn = f[1].parse::<i64>().ok();
+            let flag = |i: usize| f[i] == "1";
+            for (k, s) in shapes.iter().enumerate() {
+                let h = hits(s, &typed, vcn);
+                assert_eq!(
+                    (h.get, h.assist),
+                    (flag(2 + 2 * k), flag(3 + 2 * k)),
+                    "{typed:?} #{vcn:?} under {s:?}"
+                );
+            }
+            let h = hits(&shapes[0], &typed, vcn);
+            assert_eq!((h.palindrome, h.repdigit), (flag(10), flag(11)), "{typed:?}");
+            rows += 1;
+        }
+        assert!(rows > 0, "no posts: {body}");
+        println!("{rows} posts agree");
+    }
+
     fn plain(id: u64, uuid: &str) -> Plain {
         Plain {
             id,
