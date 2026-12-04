@@ -4,6 +4,7 @@ use crate::error::{ApiError, ApiResult};
 use crate::http::{JsonBody, Query, Reply, empty, js_number, js_string, js_to_number, reply};
 use crate::routes::counter::thread_visible_to;
 use crate::routes::user::truthy;
+use crate::search;
 use crate::session::{Authed, MaybeUser};
 use crate::state::AppState;
 use crate::statsread::coverage;
@@ -13,7 +14,7 @@ use axum::Router;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::routing::{get, post};
-use chrono::{Duration as ChronoDuration, NaiveDate, TimeZone};
+use chrono::{Duration as ChronoDuration, NaiveDate, NaiveTime, TimeZone, Utc};
 use chrono_tz::America::New_York;
 use serde_json::{Map, Value, json};
 use std::collections::{HashMap, HashSet};
@@ -62,7 +63,7 @@ pub fn routes() -> Router<AppState> {
         .route("/thread/getCountByUuid", post(count_by_uuid))
         .route("/thread/findPostByThreadAndRawCount", post(by_raw_count))
         .route("/thread/findPostByThreadAndNumber", post(by_number))
-        .route("/thread/findPostByThreadAndComment", post(by_comment))
+        .route("/thread/searchPosts", post(search_posts))
         .route("/thread/modToggleThreadLock", post(toggle_lock))
         .route("/thread/modToggleSilentThreadLock", post(toggle_silent_lock))
 }
@@ -81,7 +82,7 @@ fn is_day(s: &str) -> bool {
             .all(|(i, c)| i == 4 || i == 7 || c.is_ascii_digit())
 }
 
-async fn viewer(state: &AppState, user: Option<&crate::session::SessionUser>) -> ApiResult<Option<Value>> {
+pub(crate) async fn viewer(state: &AppState, user: Option<&crate::session::SessionUser>) -> ApiResult<Option<Value>> {
     match user {
         Some(u) => db::find_counter(state, &u.uuid).await,
         None => Ok(None),
@@ -647,7 +648,7 @@ fn quantile(v: &[f64], q: f64) -> f64 {
     }
 }
 
-fn distribution(records: &[&Value], custom: Option<f64>) -> Vec<Value> {
+fn distribution(records: &[&Value], custom: Option<f64>, excluded: &[String]) -> Vec<Value> {
     let mut by: Vec<(String, Vec<f64>)> = Vec::new();
     for r in records {
         let t = js_number(&r["time"]);
@@ -656,6 +657,9 @@ fn distribution(records: &[&Value], custom: Option<f64>) -> Vec<Value> {
         }
         for u in r["qualifiedCounters"].as_array().into_iter().flatten() {
             let u = js_string(u);
+            if excluded.contains(&u) {
+                continue;
+            }
             match by.iter_mut().find(|x| x.0 == u) {
                 Some(s) => s.1.push(t),
                 None => by.push((u, vec![t])),
@@ -684,7 +688,7 @@ fn distribution(records: &[&Value], custom: Option<f64>) -> Vec<Value> {
     out.into_iter().map(|x| x.1).collect()
 }
 
-fn hall_of_speed(records: &[&Value]) -> Vec<Value> {
+fn hall_of_speed(records: &[&Value], excluded: &[String]) -> Vec<Value> {
     let mut best: Vec<(String, &Value)> = Vec::new();
     for r in records {
         let t = js_number(&r["time"]);
@@ -693,6 +697,9 @@ fn hall_of_speed(records: &[&Value]) -> Vec<Value> {
         }
         for u in r["qualifiedCounters"].as_array().into_iter().flatten() {
             let u = js_string(u);
+            if excluded.contains(&u) {
+                continue;
+            }
             match best.iter_mut().find(|x| x.0 == u) {
                 Some(slot) => {
                     if t < js_number(&slot.1["time"]) {
@@ -833,6 +840,17 @@ async fn thread_stats_details(
     )
     .await;
     let records = details_for_range(&stats, &kind, date.as_deref(), start.as_deref(), end.as_deref());
+    speed_reply(&state, &name, &kind, sort, &body, records).await
+}
+
+pub(crate) async fn speed_reply(
+    state: &AppState,
+    name: &str,
+    kind: &str,
+    sort: &str,
+    body: &JsonBody,
+    records: Vec<Value>,
+) -> ApiResult<Reply> {
     let offset = {
         let n = js_number(body.get("offset"));
         if n.is_nan() { 0.0 } else { n.max(0.0) }
@@ -843,7 +861,11 @@ async fn thread_stats_details(
         .map(|a| a.iter().filter_map(|u| u.as_str().map(str::to_owned)).collect())
         .unwrap_or_default();
     let has_sel = !selected.is_empty();
-    let mut sorted: Vec<&Value> = records.iter().collect();
+    let solo = body.get("solo").as_bool() == Some(true);
+    let mut sorted: Vec<&Value> = records
+        .iter()
+        .filter(|r| !solo || r["qualifiedCounters"].as_array().is_some_and(|q| q.len() == 1))
+        .collect();
     sorted.sort_by(|a, b| time_of(a).partial_cmp(&time_of(b)).unwrap_or(std::cmp::Ordering::Equal));
     let filtered: Vec<&Value> = if has_sel {
         sorted
@@ -867,12 +889,13 @@ async fn thread_stats_details(
         .as_f64()
         .filter(|f| f.is_finite())
         .map(|f| f.clamp(0.0, 100.0) / 100.0);
-    let dist = distribution(base, custom);
-    let dist_real = distribution(&real, custom);
-    let dist_fake = distribution(&fake, custom);
-    let hall = hall_of_speed(base);
-    let hall_real = hall_of_speed(&real);
-    let hall_fake = hall_of_speed(&fake);
+    let excluded = crate::routes::stats_query::banned(state).await?;
+    let dist = distribution(base, custom, &excluded);
+    let dist_real = distribution(&real, custom, &excluded);
+    let dist_fake = distribution(&fake, custom, &excluded);
+    let hall = hall_of_speed(base, &excluded);
+    let hall_real = hall_of_speed(&real, &excluded);
+    let hall_fake = hall_of_speed(&fake, &excluded);
     let mut composed: Vec<Value> = if has_sel && kind == "splitSpeed" {
         compose_split_pages(&real, &fake, 50)
     } else {
@@ -906,7 +929,7 @@ async fn thread_stats_details(
             need.push(&h["obj"]);
         }
     }
-    let posts = resolve_posts(&state, &name, &count_numbers(&need)).await?;
+    let posts = resolve_posts(state, name, &count_numbers(&need)).await?;
     let paged: Vec<Value> = paged.iter().map(|r| rehydrate(r, &posts)).collect();
     let hall_fix = |rows: &[Value]| -> Vec<Value> {
         rows.iter()
@@ -939,7 +962,7 @@ async fn thread_stats_details(
     let counters = if uuids.is_empty() {
         Vec::new()
     } else {
-        db::find_counters(&state, &uuids).await?
+        db::find_counters(state, &uuids).await?
     };
     Ok(reply(json!({
         "records": paged, "counters": counters, "offset": offset, "limit": limit, "total": composed.len(), "hasMore": has_more,
@@ -1095,17 +1118,29 @@ pub fn rob_window(start: Option<&str>, end: Option<&str>) -> Option<(Option<i64>
     ))
 }
 
+const ROBS_HIDDEN_DAYS: i64 = 2;
+
+pub fn robs_visible_before_ms() -> i64 {
+    let first_hidden = Utc::now().with_timezone(&New_York).date_naive() - ChronoDuration::days(ROBS_HIDDEN_DAYS);
+    New_York
+        .from_local_datetime(&first_hidden.and_time(NaiveTime::MIN))
+        .earliest()
+        .map_or(0, |d| d.timestamp_millis())
+}
+
 async fn all_robs(state: &AppState) -> ApiResult<Vec<(i64, String, f64, f64, String)>> {
     let rows: Vec<(i32, String, Option<String>, Option<i64>, Option<String>)> =
         sqlx::query_as("SELECT id, counterUUID, postUUID, moneyRobbed, timestamp FROM rob ORDER BY id ASC")
             .fetch_all(&state.pool)
             .await?;
+    let before = robs_visible_before_ms() as f64;
     Ok(rows
         .into_iter()
         .map(|(id, c, p, m, t)| {
             let ts = t.as_deref().map(js_to_number).filter(|x| !x.is_nan()).unwrap_or(0.0);
             (i64::from(id), c, m.unwrap_or(0) as f64, ts, p.unwrap_or_default())
         })
+        .filter(|r| r.3 < before)
         .collect())
 }
 
@@ -1291,47 +1326,10 @@ async fn mark_split_fake(State(state): State<AppState>, Authed(user): Authed, bo
     let (sn, en) = (js_number(&s["validCountNumber"]), js_number(&e["validCountNumber"]));
     if perm == "own" {
         if is_fake {
-            let day = js_to_number(&js_string(&e["timestamp"]));
-            let key = chrono::DateTime::from_timestamp_millis(day as i64)
-                .map(|t| t.with_timezone(&New_York).format("%Y-%m-%d").to_string())
-                .unwrap_or_default();
-            let find = |v: &Value| -> Option<Value> {
-                v.as_array()?
-                    .iter()
-                    .find(|r| js_number(&r["startCountNumber"]) == sn && js_number(&r["endCountNumber"]) == en)
-                    .cloned()
-            };
-            let day_stats = store::load_thread_stats(
-                &state,
-                thread,
-                ThreadStatsOpts {
-                    date: Some(&key),
-                    full: true,
-                    include_rollup: false,
-                    ..Default::default()
-                },
-            )
-            .await;
-            let mut rec = day_stats.get(&key).and_then(|d| find(&d["splitSpeed"]));
-            if rec.is_none() {
-                let all = store::load_thread_stats(
-                    &state,
-                    thread,
-                    ThreadStatsOpts {
-                        full: true,
-                        ..Default::default()
-                    },
-                )
-                .await;
-                rec = all.get("all").and_then(|d| find(&d["splitSpeed"]));
-            }
-            let Some(rec) = rec else {
-                return Err(bare(StatusCode::NOT_FOUND));
-            };
-            if !rec["qualifiedCounters"]
-                .as_array()
-                .is_some_and(|q| q.iter().any(|u| *u == c["uuid"]))
-            {
+            let qualified = crate::routes::speed_board::split_qualified(&state, thread, sn as i64, en as i64)
+                .await?
+                .ok_or_else(|| bare(StatusCode::NOT_FOUND))?;
+            if !qualified.iter().any(|u| Some(u.as_str()) == c["uuid"].as_str()) {
                 return Err(bare(StatusCode::FORBIDDEN));
             }
         } else {
@@ -1474,7 +1472,8 @@ async fn load_newer(State(state): State<AppState>, q: Query) -> ApiResult<Reply>
 }
 
 async fn robs(State(state): State<AppState>) -> ApiResult<Reply> {
-    let rows = sqlx::query("SELECT * FROM rob ORDER BY id DESC")
+    let rows = sqlx::query("SELECT * FROM rob WHERE CAST(timestamp AS UNSIGNED) < ? ORDER BY id DESC")
+        .bind(robs_visible_before_ms())
         .fetch_all(&state.pool)
         .await?;
     Ok(reply(entity::ROB.rows(&rows)))
@@ -2055,6 +2054,10 @@ async fn count_by_uuid(State(state): State<AppState>, body: JsonBody) -> ApiResu
 }
 
 async fn search_result(state: &AppState, posts: Vec<Value>) -> ApiResult<Reply> {
+    Ok(reply(search_payload(state, posts).await?))
+}
+
+async fn search_payload(state: &AppState, posts: Vec<Value>) -> ApiResult<Value> {
     let counters = authors(state, &posts).await?;
     let mut tids: Vec<String> = Vec::new();
     for p in &posts {
@@ -2077,9 +2080,7 @@ async fn search_result(state: &AppState, posts: Vec<Value>) -> ApiResult<Reply> 
         .map(|r| entity::THREAD.json(r))
         .collect()
     };
-    Ok(reply(
-        json!({ "posts": posts, "counters": counters, "threads": threads }),
-    ))
+    Ok(json!({ "posts": posts, "counters": counters, "threads": threads }))
 }
 
 async fn by_raw_count(State(state): State<AppState>, body: JsonBody) -> ApiResult<Reply> {
@@ -2122,35 +2123,206 @@ async fn by_number(State(state): State<AppState>, body: JsonBody) -> ApiResult<R
     search_result(&state, posts).await
 }
 
-async fn by_comment(State(state): State<AppState>, Authed(user): Authed, body: JsonBody) -> ApiResult<Reply> {
-    match db::find_counter(&state, &user.uuid).await? {
-        Some(c) if has_role(&c, "admin") || has_role(&c, "mod") => {}
-        _ => return Err(bare(StatusCode::FORBIDDEN)),
+pub(crate) fn is_staff(viewer: Option<&Value>) -> bool {
+    viewer.is_some_and(|c| has_role(c, "admin") || has_role(c, "mod"))
+}
+
+pub(crate) struct VisibleThread {
+    pub(crate) id: i64,
+    pub(crate) uuid: String,
+    pub(crate) double: bool,
+    pub(crate) reset: bool,
+    pub(crate) counting: bool,
+    pub(crate) name: String,
+    pub(crate) title: String,
+    pub(crate) color: String,
+    pub(crate) split: Option<SplitShape>,
+    pub(crate) milestone: Option<crate::query::Milestone>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct SplitShape {
+    pub(crate) size: i64,
+    pub(crate) offset: i64,
+}
+
+fn milestone(t: &Value) -> Option<crate::query::Milestone> {
+    let split = t["countsPerSplit"].as_i64().filter(|n| *n > 0)?;
+    let per_get = t["splitsPerGet"].as_i64().filter(|n| *n > 0)?;
+    Some(crate::query::Milestone {
+        thread: t["id"].as_i64()?,
+        get_size: split * per_get,
+        offset: t["splitOffset"].as_i64().unwrap_or(0),
+        reset: t["resetOnMistakes"] == json!(true),
+    })
+}
+
+fn split_shape(t: &Value) -> Option<SplitShape> {
+    let size = t["countsPerSplit"].as_i64().filter(|n| *n > 0)?;
+    (t["resetOnMistakes"] != json!(true)).then(|| SplitShape {
+        size,
+        offset: t["splitOffset"].as_i64().unwrap_or(0),
+    })
+}
+
+pub(crate) async fn visible_threads(state: &AppState, viewer: Option<&Value>) -> ApiResult<Vec<VisibleThread>> {
+    let rows = sqlx::query("SELECT * FROM thread").fetch_all(&state.pool).await?;
+    Ok(rows
+        .iter()
+        .map(|r| entity::THREAD.json(r))
+        .filter(|t| thread_visible_to(t, viewer))
+        .filter_map(|t| {
+            Some(VisibleThread {
+                id: t["id"].as_i64()?,
+                uuid: js_string(&t["uuid"]),
+                double: t["allowDoublePosts"] == json!(true),
+                reset: t["resetOnMistakes"] == json!(true),
+                counting: t["autoValidated"] == json!(true),
+                name: js_string(&t["name"]),
+                title: js_string(&t["title"]),
+                color: js_string(&t["color1"]),
+                split: split_shape(&t),
+                milestone: milestone(&t),
+            })
+        })
+        .collect())
+}
+
+pub(crate) fn searchable_thread_ids(visible: &[VisibleThread], wanted: &[String]) -> Vec<i64> {
+    visible
+        .iter()
+        .filter(|t| wanted.is_empty() || wanted.contains(&t.uuid))
+        .map(|t| t.id)
+        .collect()
+}
+
+async fn posts_by_ids(state: &AppState, ids: &[u64]) -> ApiResult<Vec<Value>> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
     }
-    let Some(comment) = body.get("comment").as_str() else {
-        return Err(ApiError::Internal(anyhow::anyhow!("comment missing")));
+    let a: Vec<Value> = ids.iter().map(|i| json!(i)).collect();
+    let sql = format!("SELECT * FROM post WHERE id IN ({})", db::placeholders(a.len()));
+    let mut posts = posts_of(&db::rows(state, &sql, &a).await?);
+    posts.sort_by_key(|p| ids.iter().position(|i| Some(*i) == p["id"].as_u64()));
+    Ok(posts)
+}
+
+fn shown(posts: Vec<Value>, staff: bool, visible: &[VisibleThread], comments: bool) -> Vec<Value> {
+    let deleted = |p: &Value| p["isDeleted"] == json!(true) || (comments && p["isCommentDeleted"] == json!(true));
+    let in_visible_thread = |p: &Value| {
+        let t = js_string(&p["thread"]);
+        visible.iter().any(|v| v.uuid == t)
     };
-    let comment = comment.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_");
-    let like = format!("%{comment}%");
-    let posts = match body.str("thread").filter(|t| !t.is_empty()) {
-        Some(t) => posts_of(
-            &db::rows(
-                &state,
-                "SELECT * FROM post WHERE comment LIKE ? AND thread = ? LIMIT 20000",
-                &[json!(like), json!(t)],
-            )
-            .await?,
-        ),
-        None => posts_of(
-            &db::rows(
-                &state,
-                "SELECT * FROM post WHERE comment LIKE ? LIMIT 20000",
-                &[json!(like)],
-            )
-            .await?,
-        ),
+    posts
+        .into_iter()
+        .filter(|p| in_visible_thread(p))
+        .filter(|p| staff || !deleted(p))
+        .collect()
+}
+
+fn search_unavailable(e: anyhow::Error) -> ApiError {
+    tracing::warn!("post search: {e:#}");
+    bare(StatusCode::SERVICE_UNAVAILABLE)
+}
+
+pub(crate) fn strings(v: &Value) -> Vec<String> {
+    v.as_array()
+        .map(|a| a.iter().filter_map(Value::as_str).map(str::to_owned).collect())
+        .unwrap_or_default()
+}
+
+pub(crate) fn ms_to_us(v: &Value) -> Option<u64> {
+    v.as_f64()
+        .filter(|ms| ms.is_finite() && *ms >= 0.0)
+        .map(|ms| (ms * 1000.0) as u64)
+}
+
+const MAX_SEARCH_PAGE: u64 = 100_000_000;
+
+fn search_page(body: &JsonBody) -> (u64, search::Page) {
+    let size = search::page_size(body.get("perPage").as_u64());
+    let number = body.get("page").as_u64().unwrap_or(1).clamp(1, MAX_SEARCH_PAGE);
+    let order = match body.str("sort") {
+        Some("oldest") => search::Order::Oldest,
+        _ => search::Order::Newest,
     };
-    search_result(&state, posts).await
+    let page = search::Page {
+        order,
+        size,
+        offset: (number - 1) * u64::from(size),
+    };
+    (number, page)
+}
+
+pub(crate) fn js_i64(v: &Value) -> Option<i64> {
+    match v {
+        Value::Number(n) => n.as_i64(),
+        Value::String(s) => s.trim().parse().ok(),
+        _ => None,
+    }
+}
+
+fn search_target(body: &JsonBody) -> Option<search::Target> {
+    match body.str("kind") {
+        Some("number") => Some(search::Target::Number {
+            min: js_i64(body.get("min")),
+            max: js_i64(body.get("max")),
+        }),
+        Some("rawCount") => {
+            let value = search::clamp_raw_count(body.str("raw").unwrap_or_default());
+            (!value.is_empty()).then(|| search::Target::RawCount {
+                value,
+                matching: search::RawMatch::parse(body.str("rawMatch")),
+                case_sensitive: body.get("rawCaseSensitive").as_bool().unwrap_or(false),
+            })
+        }
+        _ => Some(search::Target::Comment {
+            needle: search::clamp_needle(body.str("q").unwrap_or_default()),
+            matching: search::Match::parse(body.str("match")),
+            case_sensitive: body.get("caseSensitive").as_bool().unwrap_or(false),
+        }),
+    }
+}
+
+fn search_filters(body: &JsonBody, visible: &[VisibleThread], staff: bool) -> Option<search::Filters> {
+    let threads = searchable_thread_ids(visible, &strings(body.get("threads")));
+    let authors = search::valid_authors(strings(body.get("authors")))?;
+    let target = search_target(body)?;
+    (!threads.is_empty()).then(|| search::Filters {
+        target,
+        threads,
+        authors,
+        from_us: ms_to_us(body.get("from")),
+        to_us: ms_to_us(body.get("to")),
+        include_deleted: staff,
+    })
+}
+
+async fn search_posts(State(state): State<AppState>, MaybeUser(user): MaybeUser, body: JsonBody) -> ApiResult<Reply> {
+    let Some(ch) = state.cfg.post_search.clone() else {
+        return Err(bare(StatusCode::SERVICE_UNAVAILABLE));
+    };
+    let viewer = viewer(&state, user.as_ref()).await?;
+    let staff = is_staff(viewer.as_ref());
+    let visible = visible_threads(&state, viewer.as_ref()).await?;
+    let (number, page) = search_page(&body);
+    let with_total = body.get("withTotal").as_bool().unwrap_or(true);
+    let found = match search_filters(&body, &visible, staff) {
+        None => search::Found {
+            ids: Vec::new(),
+            total: Some(0),
+        },
+        Some(filters) => search::find(&state.http, &ch, &filters, page, with_total)
+            .await
+            .map_err(search_unavailable)?,
+    };
+    let comments = !matches!(body.str("kind"), Some("number" | "rawCount"));
+    let posts = shown(posts_by_ids(&state, &found.ids).await?, staff, &visible, comments);
+    let mut payload = search_payload(&state, posts).await?;
+    payload["total"] = json!(found.total);
+    payload["page"] = json!(number);
+    payload["perPage"] = json!(page.size);
+    Ok(reply(payload))
 }
 
 async fn lock(state: &AppState, user: &crate::session::SessionUser, uuid: &str, silent: bool) -> ApiResult<Reply> {
@@ -2185,4 +2357,18 @@ async fn toggle_lock(State(state): State<AppState>, Authed(user): Authed, body: 
 
 async fn toggle_silent_lock(State(state): State<AppState>, Authed(user): Authed, body: JsonBody) -> ApiResult<Reply> {
     lock(&state, &user, &js_string(body.get("thread_uuid")), true).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn robs_stay_hidden_for_today_and_two_days_before() {
+        let now = Utc::now().timestamp_millis();
+        let day = 86_400_000;
+        let cutoff = robs_visible_before_ms();
+        assert!(cutoff <= now - 2 * day);
+        assert!(cutoff > now - 3 * day - 3_600_000);
+    }
 }

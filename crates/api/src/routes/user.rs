@@ -17,12 +17,13 @@ pub fn routes() -> Router<AppState> {
         .route("/user/prefs", post(update_prefs))
         .route("/user/threadPrefs", post(update_thread_prefs))
         .route("/user/threadPacePrefs", post(update_thread_pace_prefs))
+        .route("/user/columns", get(table_columns).post(save_table_columns))
         .route("/user/deleteThreadPrefs", delete(delete_thread_prefs))
         .route("/user/prefStats", get(pref_stats))
         .route("/user/shop", get(shop))
 }
 
-const PREF_KEYS: [&str; 28] = [
+const PREF_KEYS: [&str; 29] = [
     "pref_discord_pings",
     "pref_online",
     "pref_load_from_bottom",
@@ -50,6 +51,7 @@ const PREF_KEYS: [&str; 28] = [
     "pref_pace_mode",
     "pref_pace_counts",
     "pref_chat_default",
+    "pref_query_boards",
     "pref_milestones",
 ];
 
@@ -139,6 +141,9 @@ pub fn validate_prefs(prefs: &Map<String, Value>) -> Result<bool, ()> {
     checks.push(("pref_pace_counts", !counts.is_null() && !whole_in_range));
     if let Some(cd) = get("pref_chat_default") {
         checks.push(("pref_chat_default", !one_of(cd, &CHAT_DEFAULT)));
+    }
+    if let Some(b) = get("pref_query_boards") {
+        checks.push(("pref_query_boards", !one_of(b, &QUERY_BOARDS)));
     }
     if let Some(m) = get("pref_milestones") {
         checks.push(("pref_milestones", !is_bool(m)));
@@ -598,4 +603,86 @@ async fn shop(State(state): State<AppState>, Authed(_user): Authed) -> ApiResult
         .fetch_all(&state.pool)
         .await?;
     Ok(reply(entity::ITEM.rows(&rows)))
+}
+
+const COLUMNS_LIMIT: usize = 8_000;
+const MOST_COLUMNS: usize = 40;
+
+fn column_key(v: &Value) -> Option<String> {
+    let k = v.as_str()?;
+    let ok = (1..=40).contains(&k.len()) && k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+    ok.then(|| k.to_owned())
+}
+
+fn column_list(v: &Value) -> Option<Vec<Value>> {
+    let items = v.as_array()?;
+    if items.len() > MOST_COLUMNS {
+        return None;
+    }
+    items.iter().map(|k| column_key(k).map(Value::String)).collect()
+}
+
+fn merge_columns(saved: &str, body: &Value) -> Option<String> {
+    let table = column_key(&body["table"])?;
+    let order = column_list(&body["order"])?;
+    let on = column_list(&body["on"])?;
+    let mut all: Map<String, Value> = serde_json::from_str(saved).unwrap_or_default();
+    all.insert(table, json!({ "order": order, "on": on }));
+    let out = Value::Object(all).to_string();
+    (out.len() <= COLUMNS_LIMIT).then_some(out)
+}
+
+async fn saved_columns(state: &AppState, uuid: &str) -> ApiResult<String> {
+    let found = db::rows(state, "SELECT pref_columns FROM users WHERE uuid = ?", &[json!(uuid)]).await?;
+    Ok(found
+        .first()
+        .and_then(|r| {
+            sqlx::Row::try_get::<Option<String>, _>(r, "pref_columns")
+                .ok()
+                .flatten()
+        })
+        .unwrap_or_default())
+}
+
+async fn table_columns(State(state): State<AppState>, Authed(user): Authed) -> ApiResult<Reply> {
+    let saved = saved_columns(&state, &user.uuid).await?;
+    let tables: Value = serde_json::from_str(&saved).unwrap_or_else(|_| json!({}));
+    Ok(reply(json!({ "tables": tables })))
+}
+
+async fn save_table_columns(State(state): State<AppState>, Authed(user): Authed, body: JsonBody) -> ApiResult<Reply> {
+    let saved = saved_columns(&state, &user.uuid).await?;
+    let wanted = json!({ "table": body.get("table"), "order": body.get("order"), "on": body.get("on") });
+    let Some(next) = merge_columns(&saved, &wanted) else {
+        return Err(ApiError::bad_request("columns invalid"));
+    };
+    db::exec(
+        &state,
+        "UPDATE users SET pref_columns = ? WHERE uuid = ?",
+        &[json!(next), json!(user.uuid)],
+    )
+    .await?;
+    Ok(reply(json!({ "saved": true })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn columns_merge_per_table_and_reject_junk() {
+        let first = merge_columns(
+            "",
+            &json!({ "table": "speed-live", "order": ["who", "time"], "on": ["time"] }),
+        )
+        .unwrap();
+        let both = merge_columns(&first, &json!({ "table": "board", "order": ["n"], "on": [] })).unwrap();
+        let v: Value = serde_json::from_str(&both).unwrap();
+        assert_eq!(v["speed-live"]["on"], json!(["time"]));
+        assert_eq!(v["board"]["order"], json!(["n"]));
+        assert!(merge_columns("", &json!({ "table": "a b", "order": [], "on": [] })).is_none());
+        assert!(merge_columns("", &json!({ "table": "t", "order": [1], "on": [] })).is_none());
+        let many: Vec<String> = (0..41).map(|i| format!("c{i}")).collect();
+        assert!(merge_columns("", &json!({ "table": "t", "order": many, "on": [] })).is_none());
+    }
 }

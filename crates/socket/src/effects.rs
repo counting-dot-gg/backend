@@ -1,5 +1,4 @@
 use crate::app::{App, now_ms};
-use crate::config::KPartTarget;
 use crate::daily::{eastern_day_key, uuid_ms};
 use crate::model::{CounterRef, Post, ThreadMeta};
 use crate::splits::{self, Kind};
@@ -41,6 +40,7 @@ async fn on_post(app: &Arc<App>, post: &Post, origin: &Origin) {
     let mut emit_total_counts = None;
     let mut milestones: Vec<(String, String, String, Value)> = Vec::new();
     let mut daily_count = None;
+    let mut daily_hits = None;
     {
         let mut d = app.daily.lock();
         d.last_updated = Some(post.uuid.clone());
@@ -70,8 +70,17 @@ async fn on_post(app: &Arc<App>, post: &Post, origin: &Origin) {
                 ));
             }
         }
+        if post.is_count && !post.is_valid_count && !post.is_deleted {
+            d.add_mistake(&thread.uuid, &counter);
+        }
         if post.is_valid_count {
-            daily_count = Some(d.add_count(&thread.uuid, &counter));
+            let hits = post_codec::milestone::hits(
+                &crate::daily::shape_of(&thread),
+                post.raw_count.as_deref().unwrap_or(""),
+                post.valid_count_number,
+            );
+            daily_count = Some(d.add_count(&thread.uuid, &counter, hits, uuid_ms(&post.uuid)));
+            daily_hits = Some(hits);
             if let Some(tc) = d.total_counts.filter(|t| *t != 0) {
                 let tc = tc + 1;
                 d.total_counts = Some(tc);
@@ -166,6 +175,21 @@ async fn on_post(app: &Arc<App>, post: &Post, origin: &Origin) {
         if let Some(xp) = xp_for(post, &thread) {
             app.add_xp(&counter.uuid, xp).await;
         }
+    }
+
+    if let Some(h) = daily_hits.filter(|h| h.get || h.assist || h.palindrome || h.repdigit) {
+        app.to(
+            format!("thread_{}", thread.uuid),
+            "dailyHits",
+            &json!({
+                "counter": counter.uuid,
+                "gets": i64::from(h.get),
+                "assists": i64::from(h.assist),
+                "palindromes": i64::from(h.palindrome),
+                "repdigits": i64::from(h.repdigit),
+            }),
+        )
+        .await;
     }
 
     let msg = json!({
@@ -287,76 +311,19 @@ fn kpart_alert(app: &Arc<App>, post: &Post, t: &ThreadMeta) {
     if !post.is_valid_count {
         return;
     }
-    let vt = t.validation_type.as_str();
-    const NUMERIC: [&str; 13] = [
-        "main",
-        "slow",
-        "bars",
-        "parity",
-        "yoco",
-        "roulette",
-        "tslc",
-        "randomhour",
-        "randomminute",
-        "waitx",
-        "1inx",
-        "wait_2",
-        "fast_tslc",
-    ];
+    let Some(kind) = splits::rule(t) else { return };
+    if !splits::is_boundary(t, kind, post) {
+        return;
+    }
     let ids = &app.cfg.discord;
-    let side_or_other = || {
-        if t.allow_double_posts {
-            ids.kpart_other.clone()
-        } else {
-            ids.kpart_side.clone()
-        }
+    let target = if matches!(kind, Kind::Numeric) && t.name == "main" {
+        ids.kpart_main.clone()
+    } else if t.allow_double_posts {
+        ids.kpart_other.clone()
+    } else {
+        ids.kpart_side.clone()
     };
-    let run = |kind: Kind, target: Option<KPartTarget>| splits::spawn(app, t.clone(), post.clone(), kind, target);
-    if NUMERIC.contains(&vt) {
-        let c = post.raw_count.as_deref().map_or(f64::NAN, |r| parse_int(r, None));
-        let odd_thread = t.name == "odds" || t.name == "odds_double";
-        if c % 100.0 == 0.0 || (odd_thread && c % 100.0 == 1.0) {
-            let target = if t.name == "main" {
-                ids.kpart_main.clone()
-            } else {
-                side_or_other()
-            };
-            run(Kind::Numeric, target);
-        }
-        return;
-    }
-    if vt == "letters" {
-        if post.raw_count.as_deref().is_some_and(|r| r.ends_with('A')) {
-            run(Kind::Letters, side_or_other());
-        }
-        return;
-    }
-    let Some(n) = post.valid_count_number.filter(|n| *n > 1) else {
-        return;
-    };
-    let (per_split, per_get) = match vt {
-        "alphanumerics" => (36, 36),
-        "base62" => (62, 62),
-        "base64" => (64, 16),
-        "coordinates" | "wave" | "incremental_odds" | "username" | "roman" | "words" => (100, 10),
-        "mayan" => (20, 20),
-        "permutations" | "factoradic" => (120, 6),
-        "dates" => (487, 3),
-        "military" | "time" => (60, 15),
-        "binary" | "hexadecimal" | "quaternary" | "octonary" => (64, 16),
-        "ternary" | "nonary" => (81, 9),
-        "quinary" => (125, 5),
-        "senary" => (108, 12),
-        "septenary" => (49, 21),
-        "no_repdigits" => (29, 29),
-        _ => (
-            t.row.get("countsPerSplit").and_then(|v| v.as_i64()).unwrap_or(0),
-            t.row.get("splitsPerGet").and_then(|v| v.as_i64()).unwrap_or(0),
-        ),
-    };
-    if per_split > 0 && per_get > 0 && n % per_split == 0 {
-        run(Kind::CountNumber { per_split, per_get }, side_or_other());
-    }
+    splits::spawn(app, t.clone(), post.clone(), kind, target);
 }
 
 async fn mentions(app: &App, post: &Post) {
@@ -425,16 +392,6 @@ async fn new_day(app: &Arc<App>) {
     let _ = totals;
     for u in uuids {
         app.to(format!("thread_{u}"), "dailyHOC", &json!({})).await;
-    }
-    if let Ok(robs) = crate::daily::today_robs(app, now_ms()).await {
-        let ids: Vec<String> = robs
-            .iter()
-            .filter_map(|r| r["counterUUID"].as_str().map(str::to_owned))
-            .collect();
-        let counters = app.counters_of(&ids).await;
-        let mut d = app.daily.lock();
-        d.robs = robs;
-        d.rob_counters = counters;
     }
 }
 

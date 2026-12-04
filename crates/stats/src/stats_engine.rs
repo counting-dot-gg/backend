@@ -1409,40 +1409,43 @@ fn build_accuracy_boards(
         let Some(ts) = thread_stats.get_mut(thread_name) else {
             continue;
         };
-
-        let mut sample: Vec<f64> = rows
-            .iter()
-            .filter(|(_, c, m)| c + m >= PRIOR_FIT_MIN_ATTEMPTS)
-            .map(|(_, c, m)| *c as f64 / (*c + *m) as f64)
-            .collect();
-        if sample.len() < 2 {
-            sample = rows.iter().map(|(_, c, m)| *c as f64 / (*c + *m) as f64).collect();
-        }
-        let (alpha, beta) = fit_accuracy_prior(&sample);
-
-        let mut board: Vec<AccuracyEntry> = rows
-            .into_iter()
-            .map(|(counter, counts, mistakes)| {
-                let attempts = counts + mistakes;
-                AccuracyEntry {
-                    counter: counter.to_string(),
-                    counts,
-                    mistakes,
-                    accuracy: counts as f64 / attempts as f64,
-                    score: accuracy_score(counts, attempts, alpha, beta),
-                }
-            })
-            .collect();
-
-        board.sort_unstable_by(|a, b| {
-            b.score
-                .partial_cmp(&a.score)
-                .unwrap_or(std::cmp::Ordering::Equal)
-                .then_with(|| b.counts.cmp(&a.counts))
-                .then_with(|| a.counter.cmp(&b.counter))
-        });
-        ts.accuracy = Some(board);
+        ts.accuracy = Some(accuracy_board(
+            rows.into_iter()
+                .map(|(c, counts, mistakes)| (c.to_owned(), counts, mistakes)),
+        ));
     }
+}
+
+pub fn accuracy_board(rows: impl IntoIterator<Item = (String, i64, i64)>) -> Vec<AccuracyEntry> {
+    let rows: Vec<(String, i64, i64)> = rows.into_iter().filter(|(_, c, m)| c + m > 0).collect();
+    let rate = |c: i64, m: i64| c as f64 / (c + m) as f64;
+    let mut sample: Vec<f64> = rows
+        .iter()
+        .filter(|(_, c, m)| c + m >= PRIOR_FIT_MIN_ATTEMPTS)
+        .map(|(_, c, m)| rate(*c, *m))
+        .collect();
+    if sample.len() < 2 {
+        sample = rows.iter().map(|(_, c, m)| rate(*c, *m)).collect();
+    }
+    let (alpha, beta) = fit_accuracy_prior(&sample);
+    let mut board: Vec<AccuracyEntry> = rows
+        .into_iter()
+        .map(|(counter, counts, mistakes)| AccuracyEntry {
+            counter,
+            counts,
+            mistakes,
+            accuracy: rate(counts, mistakes),
+            score: accuracy_score(counts, counts + mistakes, alpha, beta),
+        })
+        .collect();
+    board.sort_unstable_by(|a, b| {
+        b.score
+            .partial_cmp(&a.score)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| b.counts.cmp(&a.counts))
+            .then_with(|| a.counter.cmp(&b.counter))
+    });
+    board
 }
 
 async fn flush_dirty_counters(
@@ -1570,7 +1573,7 @@ pub fn settled_end(after: u64, newest: u64, present: &[(u64, i64)], now_ms: i64,
     newest
 }
 
-fn classify_posts(posts: &[Post], thread: &Thread) -> (Vec<Post>, Vec<Post>, Vec<Post>) {
+pub fn classify_posts(posts: &[Post], thread: &Thread) -> (Vec<Post>, Vec<Post>, Vec<Post>) {
     let mut gets = Vec::new();
     let mut assists = Vec::new();
     let mut splits = Vec::new();

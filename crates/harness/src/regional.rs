@@ -19,10 +19,14 @@ const THREADS: [ThreadSpec; 2] = [
     ThreadSpec {
         name: "regional",
         allow_double_posts: true,
+        per_get: None,
+        reset_on_mistakes: false,
     },
     ThreadSpec {
         name: "regional_no_doubles",
         allow_double_posts: false,
+        per_get: None,
+        reset_on_mistakes: false,
     },
 ];
 const ACCOUNTS: usize = 5;

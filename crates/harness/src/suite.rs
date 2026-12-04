@@ -1,4 +1,4 @@
-use anyhow::{Result, bail, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use serde::Serialize;
 use serde_json::{Value, json};
 use sqlx::MySqlPool;
@@ -8,7 +8,7 @@ use std::pin::Pin;
 use std::time::{Duration, Instant};
 
 use crate::clickhouse::{Clickhouse, expected_rows, first_difference};
-use crate::client::Client;
+use crate::client::{Client, Event};
 use crate::env::{Account, Target, ThreadSpec, seed};
 use crate::server::Socket;
 
@@ -52,66 +52,130 @@ impl Ctx {
 
 type Case = for<'a> fn(&'a mut Ctx) -> Pin<Box<dyn Future<Output = Result<()>> + 'a>>;
 
-const THREADS: [ThreadSpec; 14] = [
+const THREADS: [ThreadSpec; 20] = [
+    ThreadSpec {
+        name: "main",
+        allow_double_posts: false,
+        per_get: None,
+        reset_on_mistakes: false,
+    },
     ThreadSpec {
         name: "h_order",
         allow_double_posts: false,
+        per_get: None,
+        reset_on_mistakes: false,
     },
     ThreadSpec {
         name: "h_mistake",
         allow_double_posts: false,
+        per_get: None,
+        reset_on_mistakes: false,
     },
     ThreadSpec {
         name: "h_double",
         allow_double_posts: false,
+        per_get: None,
+        reset_on_mistakes: false,
     },
     ThreadSpec {
         name: "h_rapid",
         allow_double_posts: true,
+        per_get: None,
+        reset_on_mistakes: false,
     },
     ThreadSpec {
         name: "h_anon",
         allow_double_posts: true,
+        per_get: None,
+        reset_on_mistakes: false,
     },
     ThreadSpec {
         name: "h_react",
         allow_double_posts: true,
+        per_get: None,
+        reset_on_mistakes: false,
     },
     ThreadSpec {
         name: "h_origin",
         allow_double_posts: true,
+        per_get: None,
+        reset_on_mistakes: false,
     },
     ThreadSpec {
         name: "h_expired",
         allow_double_posts: true,
+        per_get: None,
+        reset_on_mistakes: false,
     },
     ThreadSpec {
         name: "h_restart",
         allow_double_posts: true,
+        per_get: None,
+        reset_on_mistakes: false,
     },
     ThreadSpec {
         name: "h_ggbot",
         allow_double_posts: true,
+        per_get: None,
+        reset_on_mistakes: false,
+    },
+    ThreadSpec {
+        name: "h_ggbot_q",
+        allow_double_posts: true,
+        per_get: None,
+        reset_on_mistakes: false,
+    },
+    ThreadSpec {
+        name: "h_ggbot_hidden",
+        allow_double_posts: true,
+        per_get: None,
+        reset_on_mistakes: false,
+    },
+    ThreadSpec {
+        name: "h_ggbot_fuzzy",
+        allow_double_posts: true,
+        per_get: None,
+        reset_on_mistakes: false,
     },
     ThreadSpec {
         name: "h_moddel",
         allow_double_posts: true,
+        per_get: None,
+        reset_on_mistakes: false,
     },
     ThreadSpec {
         name: "h_split",
         allow_double_posts: true,
+        per_get: None,
+        reset_on_mistakes: false,
+    },
+    ThreadSpec {
+        name: "h_refill",
+        allow_double_posts: true,
+        per_get: None,
+        reset_on_mistakes: false,
     },
     ThreadSpec {
         name: "h_clickhouse",
         allow_double_posts: true,
+        per_get: None,
+        reset_on_mistakes: false,
+    },
+    ThreadSpec {
+        name: "h_daily",
+        allow_double_posts: true,
+        per_get: Some((5, 2)),
+        reset_on_mistakes: true,
     },
     ThreadSpec {
         name: "h_catchup",
         allow_double_posts: true,
+        per_get: None,
+        reset_on_mistakes: false,
     },
 ];
 
-const CASES: [(&str, Case); 19] = [
+const CASES: [(&str, Case); 25] = [
     ("counts_alternate_in_order", |c| Box::pin(counts_alternate_in_order(c))),
     ("wrong_count_is_rejected", |c| Box::pin(wrong_count_is_rejected(c))),
     ("double_post_is_rejected", |c| Box::pin(double_post_is_rejected(c))),
@@ -144,6 +208,13 @@ const CASES: [(&str, Case); 19] = [
     ("ggbot_answers_in_the_thread", |c| {
         Box::pin(ggbot_answers_in_the_thread(c))
     }),
+    ("ggbot_links_a_saved_query", |c| Box::pin(ggbot_links_a_saved_query(c))),
+    ("ggbot_finds_the_closest_saved_query", |c| {
+        Box::pin(ggbot_finds_the_closest_saved_query(c))
+    }),
+    ("ggbot_ignores_a_hidden_query", |c| {
+        Box::pin(ggbot_ignores_a_hidden_query(c))
+    }),
     ("moderator_deletes_a_comment", |c| {
         Box::pin(moderator_deletes_a_comment(c))
     }),
@@ -151,9 +222,18 @@ const CASES: [(&str, Case); 19] = [
         Box::pin(chosen_shuffle_seed_pays_no_xp(c))
     }),
     ("split_lands_at_a_hundred", |c| Box::pin(split_lands_at_a_hundred(c))),
+    ("split_feed_refills_from_history", |c| {
+        Box::pin(split_feed_refills_from_history(c))
+    }),
     ("clickhouse_matches_mysql", |c| Box::pin(clickhouse_matches_mysql(c))),
     ("watch_catches_up_from_the_newest_seen", |c| {
         Box::pin(watch_catches_up_from_the_newest_seen(c))
+    }),
+    ("daily_board_tallies_milestones", |c| {
+        Box::pin(daily_board_tallies_milestones(c))
+    }),
+    ("rob_reveals_nothing_to_watchers", |c| {
+        Box::pin(rob_reveals_nothing_to_watchers(c))
     }),
 ];
 
@@ -195,7 +275,7 @@ pub async fn run(bin: &Path, target: &Target, workdir: &Path, only: Option<&str>
     Ok(results)
 }
 
-fn verdict(e: &crate::client::Event) -> (bool, Option<i64>) {
+fn verdict(e: &Event) -> (bool, Option<i64>) {
     let p = &e.data["post"];
     (
         p["isValidCount"].as_bool().unwrap_or(false),
@@ -388,6 +468,20 @@ async fn repeated_chat_watch_broadcasts_once(ctx: &mut Ctx) -> Result<()> {
         .await
 }
 
+fn reveals_the_bank(e: &Event) -> bool {
+    matches!(e.name.as_str(), "bank" | "dailyRobs" | "setCounter")
+}
+
+async fn rob_reveals_nothing_to_watchers(ctx: &mut Ctx) -> Result<()> {
+    let mut watcher = ctx.watching(0, "main").await?;
+    watcher.quiet_for(Duration::from_secs(1), reveals_the_bank).await?;
+    let mut robber = ctx.watching(1, "main").await?;
+    ensure!(post_and_see(&mut robber, "main", "1").await?.0, "1 should be valid");
+    robber.emit("rob", Value::Null)?;
+    robber.wait_for(WAIT, |e| e.name == "rob_result").await?;
+    watcher.quiet_for(Duration::from_secs(1), reveals_the_bank).await
+}
+
 async fn reddit_post_is_not_relayed(ctx: &mut Ctx) -> Result<()> {
     let mut viewer = Client::connect(ctx.socket.port, None).await?;
     viewer.emit("reddit_watch", json!("harness"))?;
@@ -527,6 +621,87 @@ async fn ggbot_answers_in_the_thread(ctx: &mut Ctx) -> Result<()> {
     Ok(())
 }
 
+async fn ggbot_links_a_saved_query(ctx: &mut Ctx) -> Result<()> {
+    sqlx::query(cgg_core::query_preset::TABLE_SQL)
+        .execute(&ctx.pool)
+        .await?;
+    let owner = ctx.account(0).uuid.clone();
+    let saved = sqlx::query(
+        "INSERT INTO query_preset (ownerUuid, title, slug, search, bot, createdAt, updatedAt)          VALUES (?, 'Harness board', 'harness-board', 'by=counter', '{}', 0, 0)",
+    )
+    .bind(&owner)
+    .execute(&ctx.pool)
+    .await?;
+    let id = saved.last_insert_id();
+    let mut a = ctx.watching(0, "h_ggbot_q").await?;
+    a.post("h_ggbot_q", &format!("1 ggbot stats harness-board-{id}"))?;
+    let reply = a
+        .wait_for(WAIT, |e| e.name == "post" && e.data["post"]["authorUUID"] == "[SYSTEM]")
+        .await?;
+    let text = reply.data["post"]["rawText"].as_str().unwrap_or_default();
+    ensure!(
+        text.ends_with(&format!("/q/harness-board-{id}?for={owner})")),
+        "bot said {text}"
+    );
+    a.post("h_ggbot_q", &format!("2 ggbot stats harness-board-{id}"))?;
+    a.wait_for(WAIT, |e| e.name == "post" && e.data["post"]["authorUUID"] == "[SYSTEM]")
+        .await
+        .context("asking again straight away got no reply")?;
+    let (uses,): (i32,) = sqlx::query_as("SELECT uses FROM query_preset WHERE id = ?")
+        .bind(id)
+        .fetch_one(&ctx.pool)
+        .await?;
+    ensure!(uses == 2, "uses {uses}");
+    Ok(())
+}
+
+async fn ggbot_finds_the_closest_saved_query(ctx: &mut Ctx) -> Result<()> {
+    sqlx::query(cgg_core::query_preset::TABLE_SQL)
+        .execute(&ctx.pool)
+        .await?;
+    let owner = ctx.account(0).uuid.clone();
+    let saved = sqlx::query(
+        "INSERT INTO query_preset (ownerUuid, title, slug, search, bot, createdAt, updatedAt)          VALUES (?, 'Fuzzy weekly board', 'fuzzy-weekly-board', 'by=counter', '{}', 0, 0)",
+    )
+    .bind(&owner)
+    .execute(&ctx.pool)
+    .await?;
+    let id = saved.last_insert_id();
+    let mut a = ctx.watching(0, "h_ggbot_fuzzy").await?;
+    a.post("h_ggbot_fuzzy", "1 ggbot q fuzy weekly")?;
+    let reply = a
+        .wait_for(WAIT, |e| e.name == "post" && e.data["post"]["authorUUID"] == "[SYSTEM]")
+        .await?;
+    let text = reply.data["post"]["rawText"].as_str().unwrap_or_default();
+    ensure!(
+        text.ends_with(&format!("/q/fuzzy-weekly-board-{id}?for={owner})")),
+        "bot said {text}"
+    );
+    Ok(())
+}
+
+async fn ggbot_ignores_a_hidden_query(ctx: &mut Ctx) -> Result<()> {
+    sqlx::query(cgg_core::query_preset::TABLE_SQL)
+        .execute(&ctx.pool)
+        .await?;
+    let owner = ctx.account(0).uuid.clone();
+    let saved = sqlx::query(
+        "INSERT INTO query_preset (ownerUuid, title, slug, search, bot, hidden, createdAt, updatedAt)          VALUES (?, 'Hidden board', 'hidden-board', 'by=counter', '{}', 1, 0, 0)",
+    )
+    .bind(&owner)
+    .execute(&ctx.pool)
+    .await?;
+    let id = saved.last_insert_id();
+    let mut a = ctx.watching(0, "h_ggbot_hidden").await?;
+    a.post("h_ggbot_hidden", &format!("1 ggbot q hidden-board-{id}"))?;
+    let reply = a
+        .wait_for(WAIT, |e| e.name == "post" && e.data["post"]["authorUUID"] == "[SYSTEM]")
+        .await?;
+    let text = reply.data["post"]["rawText"].as_str().unwrap_or_default();
+    ensure!(text.starts_with("I don't know a saved query"), "bot said {text}");
+    Ok(())
+}
+
 async fn moderator_deletes_a_comment(ctx: &mut Ctx) -> Result<()> {
     let mod_uuid = ctx.account(1).uuid.clone();
     sqlx::query("UPDATE counters SET roles = '[\"counter\",\"mod\"]' WHERE uuid = ?")
@@ -654,6 +829,36 @@ async fn clickhouse_matches_mysql(ctx: &mut Ctx) -> Result<()> {
     clickhouse_agrees(ctx, &ch, 7, "after ClickHouse lost everything").await
 }
 
+async fn split_feed_refills_from_history(ctx: &mut Ctx) -> Result<()> {
+    let mut a = ctx.watching(0, "h_refill").await?;
+    for n in 1..=100 {
+        a.post("h_refill", &n.to_string())?;
+        a.own_post(&n.to_string(), WAIT).await?;
+        tokio::time::sleep(Duration::from_millis(45)).await;
+    }
+    a.wait_for(WAIT, |e| e.name == "split").await.context("live split")?;
+    let client = redis::Client::open(ctx.target.redis_url.as_str())?;
+    let mut r = client.get_multiplexed_async_connection().await?;
+    let keys: Vec<String> = redis::cmd("KEYS").arg("thread_splits:*").query_async(&mut r).await?;
+    for key in keys {
+        redis::cmd("DEL").arg(key).query_async::<_, ()>(&mut r).await?;
+    }
+    let mut b = ctx.watching(1, "h_refill").await?;
+    let feed = b
+        .wait_for(WAIT, |e| e.name == "recent_splits")
+        .await
+        .context("refilled feed")?;
+    let first = &feed.data[0];
+    ensure!(first["number"] == "100", "refilled feed was {}", feed.data);
+    let me = ctx.account(0).uuid.clone();
+    ensure!(
+        first["counters"] == json!([me]),
+        "refilled counters were {}",
+        first["counters"]
+    );
+    Ok(())
+}
+
 async fn split_lands_at_a_hundred(ctx: &mut Ctx) -> Result<()> {
     let mut a = ctx.watching(0, "h_split").await?;
     for n in 1..=100 {
@@ -664,6 +869,70 @@ async fn split_lands_at_a_hundred(ctx: &mut Ctx) -> Result<()> {
     let split = a.wait_for(WAIT, |e| e.name == "split").await?;
     ensure!(split.data["number"] == "100", "split was {}", split.data);
     ensure!(split.data["validCountNumber"] == 100, "split was {}", split.data);
+    let me = ctx.account(0).uuid.clone();
+    ensure!(
+        split.data["counters"] == json!([me]),
+        "split counters were {}",
+        split.data["counters"]
+    );
+    ensure!(
+        split.data["at"].as_i64().is_some_and(|at| at > 0),
+        "split had no finish time: {}",
+        split.data
+    );
+    Ok(())
+}
+
+async fn own_daily_entry(ctx: &mut Ctx) -> Result<Value> {
+    let mut a = ctx.watching(0, "h_daily").await?;
+    let board = a.wait_for(WAIT, |e| e.name == "dailyHOC").await?;
+    let me = ctx.account(0).uuid.clone();
+    Ok(board.data[&me].clone())
+}
+
+async fn daily_board_tallies_milestones(ctx: &mut Ctx) -> Result<()> {
+    let mut a = ctx.watching(0, "h_daily").await?;
+    let mut w = ctx.watching(1, "h_daily").await?;
+    for n in 1..=12i64 {
+        let seen = post_and_see(&mut a, "h_daily", &n.to_string()).await?;
+        ensure!(seen == (true, Some(n)), "count {n} came back as {seen:?}");
+    }
+    let mut live = [0i64; 4];
+    while let Ok(e) = w.wait_for(Duration::from_secs(2), |e| e.name == "dailyHits").await {
+        for (i, k) in ["gets", "assists", "palindromes", "repdigits"].into_iter().enumerate() {
+            live[i] += e.data[k].as_i64().unwrap_or(0);
+        }
+    }
+    ensure!(live == [1, 1, 10, 10], "live hits added up to {live:?}");
+    drop(a);
+    drop(w);
+    let want = json!({ "counts": 12, "gets": 1, "assists": 1, "palindromes": 10, "repdigits": 10 });
+    let check = |e: &Value, when: &str| -> Result<()> {
+        for k in ["counts", "gets", "assists", "palindromes", "repdigits"] {
+            ensure!(e[k] == want[k], "{when}: {k} was {} in {e}", e[k]);
+        }
+        let (hour, best) = (e["hour"].as_i64().unwrap_or(0), e["bestHour"].as_i64().unwrap_or(0));
+        ensure!(
+            hour > 0 && hour + best == 12,
+            "{when}: hour {hour} and best hour {best} in {e}"
+        );
+        Ok(())
+    };
+    let e = own_daily_entry(ctx).await?;
+    check(&e, "live")?;
+    ensure!(e["mistakes"].is_null(), "mistakes before any: {e}");
+    ctx.socket.kill_and_restart().await?;
+    check(&own_daily_entry(ctx).await?, "after a restart")?;
+    let mut a = ctx.watching(0, "h_daily").await?;
+    let seen = post_and_see(&mut a, "h_daily", "99").await?;
+    ensure!(!seen.0, "the mistake 99 was accepted");
+    drop(a);
+    let e = own_daily_entry(ctx).await?;
+    check(&e, "after a reset")?;
+    ensure!(e["mistakes"] == 1, "live mistakes after 99: {e}");
+    ctx.socket.kill_and_restart().await?;
+    let e = own_daily_entry(ctx).await?;
+    ensure!(e["mistakes"] == 1, "mistakes after a restart: {e}");
     Ok(())
 }
 

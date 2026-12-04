@@ -3,6 +3,7 @@ pub const NIGHT_MODE: [&str; 3] = ["System", "On", "Off"];
 pub const SUBMIT_SHORTCUT: [&str; 3] = ["CtrlEnter", "Enter", "Off"];
 pub const CUSTOM_STRICKEN: [&str; 3] = ["Disabled", "Enabled", "Inverse"];
 pub const CHAT_DEFAULT: [&str; 3] = ["Hidden", "Collapsed", "Open"];
+pub const QUERY_BOARDS: [&str; 3] = ["Auto", "Expanded", "Compact"];
 pub const PACE_MODE: [&str; 3] = ["Split", "Get", "Counts"];
 pub const SOUND_ON_STRICKEN: [&str; 3] = ["Disabled", "All Stricken", "Only My Counts"];
 pub const POST_STYLE: [&str; 4] = ["Default", "Classic", "LC", "Minimal"];

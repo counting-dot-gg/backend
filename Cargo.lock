@@ -425,6 +425,7 @@ dependencies = [
  "getrandom 0.3.4",
  "hmac",
  "mimalloc",
+ "post_codec",
  "redis",
  "regex",
  "reqwest",
@@ -533,6 +534,7 @@ dependencies = [
 name = "cgg-socket"
 version = "0.1.0"
 dependencies = [
+ "ahash",
  "anyhow",
  "axum",
  "base64 0.22.1",

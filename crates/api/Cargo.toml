@@ -16,6 +16,7 @@ mimalloc = { version = "0.1", default-features = false }
 cgg-core = { path = "../core" }
 cgg-web = { path = "../web" }
 counting = { path = "../counting" }
+post_codec = { path = "../post_codec" }
 stats = { path = "../stats" }
 progression = { package = "cgg-progression", path = "../progression" }
 aes-gcm = "0.10"

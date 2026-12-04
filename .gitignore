@@ -13,3 +13,4 @@ target/
 .claude/settings.local.json
 *.wal
 *.wal.done
+/wal/

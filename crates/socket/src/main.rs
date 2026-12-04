@@ -31,8 +31,11 @@ mod persister;
 mod rank;
 mod regional;
 mod regional_log;
+mod replies;
 mod shuffle;
+mod speed_records;
 mod splits;
+mod stats_audit;
 mod sync;
 mod tail;
 mod thread;
@@ -69,6 +72,25 @@ async fn main() -> Result<()> {
     let redis = redis::aio::ConnectionManager::new(redis::Client::open(cfg.redis_url.as_str())?).await?;
     if std::env::args().nth(1).as_deref() == Some("seed-totals") {
         return daily::seed_totals(&pool, &mut redis.clone(), &cfg.mysql.database).await;
+    }
+
+    if std::env::args().nth(1).as_deref() == Some("stats-audit") {
+        let Some(ch) = cfg.clickhouse.clone() else {
+            anyhow::bail!("stats-audit needs CLICKHOUSE_URL");
+        };
+        return clickhouse::audit_command(ch, &cfg.redis_url, pool).await;
+    }
+    if std::env::args().nth(1).as_deref() == Some("clickhouse-rollups") {
+        let Some(ch) = cfg.clickhouse.clone() else {
+            anyhow::bail!("clickhouse-rollups needs CLICKHOUSE_URL");
+        };
+        return clickhouse::rollup_backfill_command(ch, pool).await;
+    }
+    if std::env::args().nth(1).as_deref() == Some("speed-records") {
+        let Some(ch) = cfg.clickhouse.clone() else {
+            anyhow::bail!("speed-records needs CLICKHOUSE_URL");
+        };
+        return speed_records::rebuild_command(ch, pool).await;
     }
 
     writer_lock::acquire(&cfg.mysql).await?.keep();
@@ -134,8 +156,12 @@ async fn main() -> Result<()> {
             checkpoint: checkpoints.register(clickhouse::CURSOR, start.seq),
             start,
             stats: ch_stats.clone(),
+            redis_url: cfg.redis_url.clone(),
         }
     });
+    if clickhouse_sink.is_none() {
+        tracing::warn!("clickhouse: CLICKHOUSE_URL is not set, posts are not mirrored");
+    }
 
     let threads = db::load_threads(&pool).await?;
     let metrics = Arc::new(metrics::Metrics::default());

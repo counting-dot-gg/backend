@@ -5,11 +5,17 @@ pub mod counter;
 pub mod emote;
 pub mod features;
 pub mod feedback;
+pub mod games;
 pub mod metrics;
+pub mod personal_stats;
+pub mod query_presets;
 pub mod rank;
 pub mod regional;
 pub mod server;
 pub mod sitegoals;
+pub mod speed_board;
+pub mod speed_stats;
+pub mod stats_query;
 pub mod thread;
 pub mod user;
 
@@ -30,6 +36,27 @@ pub fn throttle_rule(key: &str) -> Rule {
         limit: 150,
         ttl: Duration::from_secs(60),
     };
+    const TEXT_SEARCH: Limit = Limit {
+        limit: 60,
+        ttl: Duration::from_secs(60),
+    };
+    if key.starts_with("POST ") && key.ends_with("/thread/searchPosts") {
+        return Rule::Custom(TEXT_SEARCH);
+    }
+    const STATS_QUERY: Limit = Limit {
+        limit: 40,
+        ttl: Duration::from_secs(60),
+    };
+    if key.starts_with("POST ") && key.ends_with("/stats/query") {
+        return Rule::Custom(STATS_QUERY);
+    }
+    const PERSONAL_STATS: Limit = Limit {
+        limit: 20,
+        ttl: Duration::from_secs(60),
+    };
+    if key.starts_with("POST ") && key.ends_with("/stats/personal") {
+        return Rule::Custom(PERSONAL_STATS);
+    }
     match key.strip_prefix("GET ") {
         Some(p) if p.ends_with("/thread/{name}") || p.ends_with("/thread/recentOnLoadFull/{thread_name}") => {
             Rule::Custom(GENEROUS)
@@ -52,9 +79,15 @@ fn api() -> Router<AppState> {
         .merge(auth::routes())
         .merge(metrics::routes())
         .merge(bingo::routes())
+        .merge(games::routes())
         .merge(rank::routes())
         .merge(counter::routes())
         .merge(thread::routes())
+        .merge(stats_query::routes())
+        .merge(speed_board::routes())
+        .merge(query_presets::routes())
+        .merge(personal_stats::routes())
+        .merge(speed_stats::routes())
 }
 
 async fn not_found(req: Request) -> Response {

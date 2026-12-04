@@ -124,6 +124,8 @@ pub struct Account {
 pub struct ThreadSpec<'a> {
     pub name: &'a str,
     pub allow_double_posts: bool,
+    pub per_get: Option<(i32, i32)>,
+    pub reset_on_mistakes: bool,
 }
 
 pub async fn seed(
@@ -137,14 +139,23 @@ pub async fn seed(
             "INSERT INTO thread (uuid, name, title, description, rules, firstValidCount, validationType, \
              resetOnMistakes, allowDoublePosts, visibleTo, updatableBy, locked, autoValidated, moderators, \
              verifiers, countBans, postBans, shortDescription, color1, color2, category) \
-             VALUES (?, ?, ?, '', '', '1', 'main', 0, ?, '[\"all\"]', '[\"counter\"]', 0, 1, '[]', '[]', '[]', '[]', '', '#000', '#fff', 'Harness')",
+             VALUES (?, ?, ?, '', '', '1', 'main', ?, ?, '[\"all\"]', '[\"counter\"]', 0, 1, '[]', '[]', '[]', '[]', '', '#000', '#fff', 'Harness')",
         )
         .bind(format!("harness-thread-{i}"))
         .bind(t.name)
         .bind(t.name)
+        .bind(t.reset_on_mistakes)
         .bind(t.allow_double_posts)
         .execute(pool)
         .await?;
+        if let Some((per_split, splits)) = t.per_get {
+            sqlx::query("UPDATE thread SET countsPerSplit = ?, splitsPerGet = ? WHERE name = ?")
+                .bind(per_split)
+                .bind(splits)
+                .bind(t.name)
+                .execute(pool)
+                .await?;
+        }
     }
     let mut out = Vec::with_capacity(accounts);
     for n in 0..accounts {

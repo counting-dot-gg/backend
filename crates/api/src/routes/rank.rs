@@ -21,6 +21,7 @@ pub fn routes() -> Router<AppState> {
         .route("/rank/thread/{thread_name}", get(thread_leaderboard))
         .route("/rank/counter/{username}", get(counter_profile))
         .route("/rank/rankups/{username}", get(rank_ups))
+        .route("/rank/gg/{username}", get(gg_history))
         .route("/rank/replay/{username}", get(replay))
         .route("/rank/replay/{username}/unseen-count", get(unseen_count))
         .route(
@@ -823,6 +824,81 @@ async fn speed(State(state): State<AppState>, q: Query) -> ApiResult<Reply> {
     Ok(reply(json!({
         "p10": pct(10.0), "p25": pct(25.0), "p50": pct(50.0), "p75": pct(75.0), "p90": pct(90.0),
         "sampleSize": values.len(),
+    })))
+}
+
+const GG_BUCKET_MS: i64 = 3_600_000;
+
+async fn gg_history(State(state): State<AppState>, Path(username): Path<String>, q: Query) -> ApiResult<Reply> {
+    let counter = counter_named(&state, &username).await?;
+    let Some(season) = resolved_season(&state, &q).await? else {
+        return Ok(reply(
+            json!({ "startedAt": null, "points": [], "ranks": [], "total": 0 }),
+        ));
+    };
+    let started = js_number(&season_by_id(&state, season).await?["startedAt"]) as i64;
+    let scope = q.str("scope").filter(|s| *s != "sitewide");
+    let mut args = vec![
+        json!(GG_BUCKET_MS),
+        json!(GG_BUCKET_MS),
+        counter["uuid"].clone(),
+        json!(season),
+    ];
+    args.push(scope.map_or(Value::Null, |s| json!(s)));
+    let rows = db::rows(
+        &state,
+        "SELECT FLOOR(l.completedAt / ?) * ? AS at, SUM(l.ggAwarded) AS gg FROM challengelog l          JOIN rankchallenge t ON t.id = l.challengeId WHERE l.counterUuid = ? AND l.seasonId = ?          AND l.context = 'rank' AND l.completedAt IS NOT NULL AND l.ggAwarded > 0 AND t.threadUuid <=> ?          GROUP BY at ORDER BY at ASC",
+        &args,
+    )
+    .await?;
+    let mut sum = 0i64;
+    let points: Vec<Value> = rows
+        .iter()
+        .map(entity::row_json)
+        .map(|r| {
+            sum += js_number(&r["gg"]) as i64;
+            json!([js_number(&r["at"]) as i64, sum])
+        })
+        .collect();
+    let mut rank_args = vec![counter["uuid"].clone(), json!(season)];
+    let thread_sql = match scope {
+        Some(s) => {
+            rank_args.push(json!(s));
+            "threadUuid = ?"
+        }
+        None => "threadUuid IS NULL",
+    };
+    let ranks: Vec<Value> = db::rows(
+        &state,
+        &format!(
+            "SELECT * FROM rankupevent WHERE counterUuid = ? AND seasonId = ? AND {thread_sql} ORDER BY createdAt ASC"
+        ),
+        &rank_args,
+    )
+    .await?
+    .iter()
+    .map(|r| {
+        let e = entity::RANK_UP_EVENT.json(r);
+        json!([js_number(&e["createdAt"]) as i64, e["toRank"], e["toDivision"]])
+    })
+    .collect();
+    let mut total_args = vec![counter["uuid"].clone(), json!(season)];
+    if let Some(s) = scope {
+        total_args.push(json!(s));
+    }
+    let total = db::rows(
+        &state,
+        &format!("SELECT ggTotal FROM threadrank WHERE counterUuid = ? AND seasonId = ? AND {thread_sql} LIMIT 1"),
+        &total_args,
+    )
+    .await?
+    .first()
+    .map_or(sum, |r| js_number(&entity::row_json(r)["ggTotal"]) as i64);
+    Ok(reply(json!({
+        "startedAt": started,
+        "points": points,
+        "ranks": ranks,
+        "total": total,
     })))
 }
 

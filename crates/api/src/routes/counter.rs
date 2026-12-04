@@ -19,6 +19,7 @@ pub fn routes() -> Router<AppState> {
         .route("/counter/info", get(info))
         .route("/counter/load_counter", post(load_counter))
         .route("/counter/load_counters", post(load_counters))
+        .route("/counter/lookup", get(lookup))
         .route("/counter/counters/{page}", get(counters_page))
         .route("/counter/countersByXP/{page}", get(counters_by_xp))
         .route("/counter/achievements/{uuid}", get(achievements_for))
@@ -170,6 +171,37 @@ async fn load_counters(State(state): State<AppState>, body: JsonBody) -> ApiResu
         .map(|a| a.iter().map(crate::http::js_string).collect())
         .unwrap_or_default();
     Ok(reply(db::find_counters(&state, &uuids).await?))
+}
+
+const LOOKUP_LIMIT: usize = 8;
+const LOOKUP_MAX_CHARS: usize = 32;
+
+fn like_escape(s: &str) -> String {
+    s.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_")
+}
+
+async fn lookup(State(state): State<AppState>, q: Query) -> ApiResult<Reply> {
+    let term: String = q
+        .str("q")
+        .unwrap_or_default()
+        .trim()
+        .chars()
+        .take(LOOKUP_MAX_CHARS)
+        .collect();
+    if term.is_empty() {
+        return Ok(reply(Vec::<Value>::new()));
+    }
+    let like = format!("%{}%", like_escape(&term));
+    let rows = sqlx::query(&format!(
+        "SELECT * FROM counters WHERE roles LIKE '%counter%' AND (username LIKE ? OR name LIKE ?) \
+         ORDER BY username = ? DESC, xp DESC LIMIT {LOOKUP_LIMIT}"
+    ))
+    .bind(&like)
+    .bind(&like)
+    .bind(&term)
+    .fetch_all(&state.pool)
+    .await?;
+    Ok(reply(entity::COUNTER.rows(&rows)))
 }
 
 fn page_offset(page: &str) -> i64 {
