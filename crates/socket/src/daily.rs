@@ -72,6 +72,7 @@ pub struct Daily {
     pub all: IndexMap<String, Entry>,
     pub total_counts: Option<i64>,
     pub total_posts: Option<i64>,
+    pub last_post_id: Option<i64>,
     pub last_updated: Option<String>,
     pub bank: Option<i64>,
 }
@@ -354,6 +355,7 @@ pub async fn load(app: &App, upto_id: u64) -> anyhow::Result<Daily> {
     };
     d.total_counts = Some(total_counts);
     d.total_posts = Some(max_id);
+    d.last_post_id = Some(max_id);
 
     if let Some(main) = app.thread("main") {
         let main_id = main.meta.read().id;

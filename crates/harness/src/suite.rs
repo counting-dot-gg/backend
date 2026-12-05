@@ -52,7 +52,7 @@ impl Ctx {
 
 type Case = for<'a> fn(&'a mut Ctx) -> Pin<Box<dyn Future<Output = Result<()>> + 'a>>;
 
-const THREADS: [ThreadSpec; 20] = [
+const THREADS: [ThreadSpec; 21] = [
     ThreadSpec {
         name: "main",
         allow_double_posts: false,
@@ -168,6 +168,12 @@ const THREADS: [ThreadSpec; 20] = [
         reset_on_mistakes: true,
     },
     ThreadSpec {
+        name: "h_total",
+        allow_double_posts: true,
+        per_get: None,
+        reset_on_mistakes: false,
+    },
+    ThreadSpec {
         name: "h_catchup",
         allow_double_posts: true,
         per_get: None,
@@ -175,7 +181,7 @@ const THREADS: [ThreadSpec; 20] = [
     },
 ];
 
-const CASES: [(&str, Case); 25] = [
+const CASES: [(&str, Case); 26] = [
     ("counts_alternate_in_order", |c| Box::pin(counts_alternate_in_order(c))),
     ("wrong_count_is_rejected", |c| Box::pin(wrong_count_is_rejected(c))),
     ("double_post_is_rejected", |c| Box::pin(double_post_is_rejected(c))),
@@ -231,6 +237,9 @@ const CASES: [(&str, Case); 25] = [
     }),
     ("daily_board_tallies_milestones", |c| {
         Box::pin(daily_board_tallies_milestones(c))
+    }),
+    ("sitewide_total_survives_restarts", |c| {
+        Box::pin(sitewide_total_survives_restarts(c))
     }),
     ("rob_reveals_nothing_to_watchers", |c| {
         Box::pin(rob_reveals_nothing_to_watchers(c))
@@ -888,6 +897,53 @@ async fn own_daily_entry(ctx: &mut Ctx) -> Result<Value> {
     let board = a.wait_for(WAIT, |e| e.name == "dailyHOC").await?;
     let me = ctx.account(0).uuid.clone();
     Ok(board.data[&me].clone())
+}
+
+async fn total_after(ctx: &mut Ctx, text: &str) -> Result<i64> {
+    let mut site = ctx.client(1).await?;
+    site.emit("watch", Value::String("all".into()))?;
+    let _ = site.wait_for(Duration::from_secs(1), |e| e.name == "defaultPage").await;
+    let mut a = ctx.watching(0, "h_total").await.context("watch h_total")?;
+    a.post("h_total", text)?;
+    a.own_post(text, WAIT)
+        .await
+        .with_context(|| format!("own post {text}"))?;
+    let e = site
+        .wait_for(WAIT, |e| e.name == "post" && e.data["post"]["rawText"] == text)
+        .await
+        .with_context(|| format!("sitewide post {text}"))?;
+    e.data["total_counts"]
+        .as_i64()
+        .ok_or_else(|| anyhow::anyhow!("no total_counts on {text}: {}", e.data))
+}
+
+async fn bot_message(ctx: &Ctx, thread: &str) -> Result<()> {
+    let nest = cgg_web::nest::Caller::new("harness", format!("127.0.0.1:{}", ctx.socket.nest_port));
+    nest.call("addBotMessage", json!({ "thread": { "name": thread } }), WAIT)
+        .await
+        .ok_or_else(|| anyhow::anyhow!("addBotMessage got no reply"))?;
+    Ok(())
+}
+
+async fn sitewide_total_survives_restarts(ctx: &mut Ctx) -> Result<()> {
+    let mut a = ctx.watching(0, "h_total").await?;
+    ensure!(post_and_see(&mut a, "h_total", "1").await?.0, "1 should be valid");
+    drop(a);
+    ctx.socket.kill_and_restart().await?;
+    let start = total_after(ctx, "2").await?;
+    for _ in 0..3 {
+        bot_message(ctx, "h_total").await?;
+    }
+    total_after(ctx, "3").await?;
+    tokio::time::sleep(Duration::from_secs(65)).await;
+    ctx.socket.kill_and_restart().await?;
+    let after = total_after(ctx, "4").await?;
+    ensure!(
+        after == start + 2,
+        "total after bot posts, a saved snapshot and a restart: {after}, expected {}",
+        start + 2
+    );
+    Ok(())
 }
 
 async fn daily_board_tallies_milestones(ctx: &mut Ctx) -> Result<()> {

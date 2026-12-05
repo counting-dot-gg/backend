@@ -151,6 +151,7 @@ pub struct ClickhouseConfig {
     pub backfill_chunk: usize,
     pub backfill_rate: u64,
     pub request_timeout: Duration,
+    pub audit_every: Duration,
 }
 
 impl ClickhouseConfig {
@@ -173,6 +174,12 @@ impl ClickhouseConfig {
             backfill_chunk: var("CLICKHOUSE_BACKFILL_CHUNK").unwrap_or("50000".into()).parse()?,
             backfill_rate: var("CLICKHOUSE_BACKFILL_RATE").unwrap_or("20000".into()).parse()?,
             request_timeout: Duration::from_secs(var("CLICKHOUSE_TIMEOUT_SECS").unwrap_or("60".into()).parse()?),
+            audit_every: Duration::from_secs(
+                60 * var("CLICKHOUSE_AUDIT_MINUTES")
+                    .unwrap_or("360".into())
+                    .parse::<u64>()?
+                    .max(1),
+            ),
         }))
     }
 }

@@ -1456,7 +1456,6 @@ mod rollup_stage_tests {
     }
 }
 
-const AUDIT_EVERY: Duration = Duration::from_secs(600);
 const AUDIT_FIRST_AFTER: Duration = Duration::from_secs(120);
 const AUDIT_LOG_ROWS: usize = 10;
 
@@ -1484,9 +1483,16 @@ async fn stats_tally(
 }
 
 async fn mirror_tally(c: &Client, bounds: &[(u16, u64)], names: &HashMap<u16, String>) -> Result<Option<Tally>> {
-    let newest: u64 = tsv_rows(&c.exec("SELECT max(id) FROM post FORMAT TSV", &[]).await?)
-        .next()
-        .map_or(0, |cols| num(&cols, 0));
+    let highest = bounds.iter().map(|(_, upto)| *upto).max().unwrap_or(0).to_string();
+    let newest: u64 = tsv_rows(
+        &c.exec(
+            "SELECT max(id) FROM post WHERE id >= {highest:UInt64} FORMAT TSV",
+            &[("param_highest", &highest)],
+        )
+        .await?,
+    )
+    .next()
+    .map_or(0, |cols| num(&cols, 0));
     if bounds.iter().any(|(_, upto)| *upto > newest) {
         return Ok(None);
     }
@@ -1562,7 +1568,7 @@ fn log_drift(r: &stats_audit::Report) {
 
 async fn audit_loop(c: Client, redis_url: String, mysql: cgg_core::MysqlConfig, stats: Arc<Stats>) {
     tokio::time::sleep(AUDIT_FIRST_AFTER).await;
-    let mut tick = tokio::time::interval(AUDIT_EVERY);
+    let mut tick = tokio::time::interval(c.cfg.audit_every);
     let mut redis: Option<redis::aio::ConnectionManager> = None;
     let mut pool: Option<MySqlPool> = None;
     loop {

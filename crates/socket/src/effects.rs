@@ -11,11 +11,17 @@ use std::sync::atomic::Ordering;
 use std::time::Instant;
 
 pub async fn handle(app: &Arc<App>, rec: WalRecord) {
-    if let WalRecord::Post { post, origin, .. } = rec
-        && origin != Origin::System
-    {
-        on_post(app, &post, &origin).await;
+    if let WalRecord::Post { post, origin, .. } = rec {
+        saw_post_id(app, i64::try_from(post.id).unwrap_or(i64::MAX));
+        if origin != Origin::System {
+            on_post(app, &post, &origin).await;
+        }
     }
+}
+
+fn saw_post_id(app: &App, id: i64) {
+    let mut d = app.daily.lock();
+    d.last_post_id = Some(d.last_post_id.map_or(id, |l| l.max(id)));
 }
 
 async fn on_post(app: &Arc<App>, post: &Post, origin: &Origin) {

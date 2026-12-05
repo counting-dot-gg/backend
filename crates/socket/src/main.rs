@@ -499,7 +499,7 @@ fn ipc_channel(fd: i32) -> Option<std::fs::File> {
 async fn save_totals(app: &App) {
     let (counts, posts) = {
         let d = app.daily.lock();
-        (d.total_counts, d.total_posts)
+        (d.total_counts, d.last_post_id)
     };
     let (Some(counts), Some(max_id)) = (counts, posts) else {
         return;
