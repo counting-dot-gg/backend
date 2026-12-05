@@ -791,13 +791,8 @@ async fn personal(State(state): State<AppState>, MaybeUser(user): MaybeUser, bod
         leaderboard(http, &cfg, &b, Some(zone_start_us(first_of_month(day)))),
     )
     .map_err(failed)?;
-    let single_threads = ending_threads(&visible, &threads, false);
-    let (per_day, ranks, endings) = tokio::try_join!(
-        days(http, &cfg, &b, &me),
-        best_ranks(http, &cfg, &b, &me),
-        collections(http, &cfg, &b, &me, &single_threads),
-    )
-    .map_err(failed)?;
+    let (per_day, ranks) =
+        tokio::try_join!(days(http, &cfg, &b, &me), best_ranks(http, &cfg, &b, &me)).map_err(failed)?;
     let me_id = ids_for(&state, std::slice::from_ref(&me)).await?.first().copied();
     let excluded_ids = ids_for(&state, &excluded).await?;
     let top_partners = async {
@@ -854,7 +849,6 @@ async fn personal(State(state): State<AppState>, MaybeUser(user): MaybeUser, bod
             "threads": threads_total - missing.len(),
             "threadsTotal": threads_total,
             "missing": missing,
-            "endings": tiers_json(&endings),
         },
         "doubleCounts": double_counts,
         "partners": top.iter().map(|(u, c)| json!({ "uuid": u, "count": c })).collect::<Vec<_>>(),
