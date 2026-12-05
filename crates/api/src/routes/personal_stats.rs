@@ -207,42 +207,41 @@ async fn best_ranks(
         .collect())
 }
 
-pub const SECOND_BUCKETS: u64 = 4;
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Moment {
     pub start: u64,
     pub count: u64,
 }
 
-pub fn best_moment(found: impl IntoIterator<Item = Moment>) -> Option<Moment> {
-    found
-        .into_iter()
-        .max_by(|a, b| a.count.cmp(&b.count).then(a.start.cmp(&b.start)))
-}
-
-async fn top_span(
-    http: &reqwest::Client,
-    cfg: &PostSearch,
-    b: &Base,
-    me: &str,
-    secs: u64,
-    bucket: Option<u64>,
-) -> anyhow::Result<Option<Moment>> {
-    let mut params = b.params.clone();
-    params.push(("param_me", me.to_owned()));
-    let part = bucket.map_or(String::new(), |i| format!(" AND t % {SECOND_BUCKETS} = {i}"));
-    let sql = format!(
-        "SELECT t * {secs}, c FROM (SELECT toUInt32(intDiv(tsUs, {us})) AS t, count() AS c FROM post          WHERE {base} AND authorUUID = {{me:String}}{part} GROUP BY t ORDER BY c DESC, t DESC LIMIT 1) FORMAT TSV",
-        us = secs * 1_000_000,
-        base = b.sql,
-    );
-    Ok(tsv(&run(http, cfg, sql, &params).await?).first().and_then(|r| {
+fn moment(body: &str) -> Option<Moment> {
+    tsv(body).first().and_then(|r| {
         Some(Moment {
             start: r.first()?.parse().ok()?,
             count: r.get(1)?.parse().ok()?,
         })
-    }))
+    })
+}
+
+async fn top_minute(http: &reqwest::Client, cfg: &PostSearch, b: &Base, me: &str) -> anyhow::Result<Option<Moment>> {
+    let mut params = b.params.clone();
+    params.push(("param_me", me.to_owned()));
+    let sql = format!(
+        "SELECT toUInt64(minute) * 60 AS t, sum(counts) AS c FROM count_minute FINAL \
+         WHERE {ROLLUP_WHERE} AND authorUUID = {{me:String}} GROUP BY minute HAVING c > 0 \
+         ORDER BY c DESC, t DESC LIMIT 1 FORMAT TSV"
+    );
+    Ok(moment(&run(http, cfg, sql, &params).await?))
+}
+
+async fn top_second(http: &reqwest::Client, cfg: &PostSearch, b: &Base, me: &str) -> anyhow::Result<Option<Moment>> {
+    let mut params = b.params.clone();
+    params.push(("param_me", me.to_owned()));
+    let sql = format!(
+        "SELECT bestSecondAt AS t, bestSecond AS c FROM milestone_hour FINAL \
+         WHERE {ROLLUP_WHERE} AND authorUUID = {{me:String}} AND bestSecond > 0 \
+         ORDER BY c DESC, t DESC LIMIT 1 FORMAT TSV"
+    );
+    Ok(moment(&run(http, cfg, sql, &params).await?))
 }
 
 async fn top_hour(http: &reqwest::Client, cfg: &PostSearch, b: &Base, me: &str) -> anyhow::Result<Option<Moment>> {
@@ -265,12 +264,12 @@ async fn best_moments(
     b: &Base,
     me: &str,
 ) -> anyhow::Result<[Option<Moment>; 3]> {
-    let (hour, minute) = tokio::try_join!(top_hour(http, cfg, b, me), top_span(http, cfg, b, me, 60, None))?;
-    let mut seconds = Vec::new();
-    for i in 0..SECOND_BUCKETS {
-        seconds.extend(top_span(http, cfg, b, me, 1, Some(i)).await?);
-    }
-    Ok([hour, minute, best_moment(seconds)])
+    let (hour, minute, second) = tokio::try_join!(
+        top_hour(http, cfg, b, me),
+        top_minute(http, cfg, b, me),
+        top_second(http, cfg, b, me)
+    )?;
+    Ok([hour, minute, second])
 }
 
 async fn edge_counts(
@@ -1753,13 +1752,6 @@ mod tests {
             })
         );
         assert_eq!(bests(&[]), [None, None, None, None]);
-    }
-
-    #[test]
-    fn the_busiest_moment_wins_and_ties_go_to_the_latest() {
-        let m = |start, count| Moment { start, count };
-        assert_eq!(best_moment([m(10, 3), m(20, 5), m(30, 5), m(40, 1)]), Some(m(30, 5)));
-        assert_eq!(best_moment([]), None);
     }
 
     #[test]
