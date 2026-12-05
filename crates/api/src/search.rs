@@ -12,6 +12,7 @@ const SHALLOW_OFFSET: u64 = 10_000;
 const BUCKET_IDS: u64 = 100_000;
 const TIMEOUT: Duration = Duration::from_secs(6);
 const POST: &str = "post";
+const HOUR_US: u64 = 3_600_000_000;
 const COMMENTS: &str = "post_comment";
 const COPY_CHECK_EVERY: Duration = Duration::from_secs(60);
 
@@ -474,6 +475,56 @@ async fn count(http: &reqwest::Client, cfg: &PostSearch, table: &str, f: &Filter
         .with_context(|| format!("clickhouse count {body:?}"))
 }
 
+fn rollup_total(f: &Filters) -> Option<(String, Params)> {
+    if f.include_deleted || f.target != (Target::Number { min: None, max: None }) {
+        return None;
+    }
+    let whole_hours = |us: Option<u64>| us.is_none_or(|u| u % HOUR_US == 0);
+    if !whole_hours(f.from_us) || !whole_hours(f.to_us) {
+        return None;
+    }
+    let mut conds = vec!["threadId IN {threads:Array(UInt16)}"];
+    let mut params = vec![("param_threads", number_array(&f.threads))];
+    if !f.authors.is_empty() {
+        conds.push("authorUUID IN {authors:Array(String)}");
+        params.push(("param_authors", string_array(&f.authors)));
+    }
+    if let Some(from) = f.from_us {
+        conds.push("hour >= toDateTime(intDiv({from:UInt64}, 1000000), 'America/New_York')");
+        params.push(("param_from", from.to_string()));
+    }
+    if let Some(to) = f.to_us {
+        conds.push("hour < toDateTime(intDiv({to:UInt64}, 1000000), 'America/New_York')");
+        params.push(("param_to", to.to_string()));
+    }
+    let hours = if f.authors.is_empty() {
+        crate::query::LIVE_HOURS
+    } else {
+        crate::query::MY_HOURS
+    };
+    Some((
+        format!(
+            "SELECT sum(counts) FROM {hours} WHERE {} FORMAT TSV",
+            conds.join(" AND ")
+        ),
+        params,
+    ))
+}
+
+async fn total(http: &reqwest::Client, cfg: &PostSearch, table: &str, f: &Filters) -> Result<u64> {
+    if let Some((sql, params)) = rollup_total(f) {
+        match run(http, cfg, sql, &params).await {
+            Ok(body) => {
+                if let Ok(n) = body.trim().parse() {
+                    return Ok(n);
+                }
+            }
+            Err(e) => tracing::warn!("post finder rollup total: {e:#}"),
+        }
+    }
+    count(http, cfg, table, f).await
+}
+
 async fn histogram(http: &reqwest::Client, cfg: &PostSearch, table: &str, f: &Filters) -> Result<Vec<(u64, u64)>> {
     let (where_sql, params) = where_clause(f, None);
     parse_histogram(&run(http, cfg, histogram_sql(table, &where_sql), &params).await?)
@@ -506,7 +557,7 @@ pub async fn find(
         });
     }
     let ids = page_ids(http, cfg, table, f, page, None).await?;
-    let total = count(http, cfg, table, f).await?;
+    let total = total(http, cfg, table, f).await?;
     Ok(Found {
         ids,
         total: Some(total),
@@ -516,6 +567,29 @@ pub async fn find(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn plain_count_totals_come_from_rollups_only_when_exact() {
+        let mut f = filters(Target::Number { min: None, max: None });
+        assert!(rollup_total(&f).is_some_and(|(sql, _)| sql.contains("count_hour FINAL")));
+        f.authors = vec!["a".into()];
+        assert!(rollup_total(&f).is_some_and(|(sql, _)| sql.contains("count_hour_author FINAL")));
+        f.from_us = Some(HOUR_US * 10);
+        assert!(rollup_total(&f).is_some());
+        f.from_us = Some(HOUR_US * 10 + 1);
+        assert!(rollup_total(&f).is_none());
+        f.from_us = None;
+        f.include_deleted = true;
+        assert!(rollup_total(&f).is_none());
+        assert!(
+            rollup_total(&filters(Target::Number {
+                min: Some(5),
+                max: None
+            }))
+            .is_none()
+        );
+        assert!(rollup_total(&filters(comment("x", Match::Contains))).is_none());
+    }
 
     fn comment(needle: &str, matching: Match) -> Target {
         Target::Comment {
