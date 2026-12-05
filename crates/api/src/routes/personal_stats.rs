@@ -678,10 +678,11 @@ async fn collections(
     params.push(("param_me", me.to_owned()));
     params.push(("param_ending_threads", number_array(endings_in)));
     params.push(("param_tiers", number_array(&ENDING_TIERS.map(i64::from))));
-    let widest = 10u64.pow(*ENDING_TIERS.iter().max().unwrap_or(&2));
     let sql = format!(
-        "SELECT d, intDiv(e % toUInt64(pow(10, d)), toUInt64(pow(10, d - 2))) AS cell, uniqExact(e % toUInt64(pow(10, d)))          FROM (SELECT DISTINCT toUInt64(validCountNumber % {widest}) AS e FROM post                WHERE {base} AND validCountNumber >= 0 AND authorUUID = {{me:String}}                AND threadId IN {{ending_threads:Array(UInt16)}})          ARRAY JOIN {{tiers:Array(UInt8)}} AS d GROUP BY d, cell ORDER BY d, cell FORMAT TSV",
-        base = b.sql
+        "SELECT d, intDiv(e % toUInt64(pow(10, d)), toUInt64(pow(10, d - 2))) AS cell, uniqExact(e % toUInt64(pow(10, d))) \
+         FROM (SELECT DISTINCT toUInt64(e) AS e FROM count_ending \
+               WHERE {ROLLUP_WHERE} AND authorUUID = {{me:String}} AND threadId IN {{ending_threads:Array(UInt16)}}) \
+         ARRAY JOIN {{tiers:Array(UInt8)}} AS d GROUP BY d, cell ORDER BY d, cell FORMAT TSV"
     );
     let body = run(http, cfg, sql, &params).await?;
     let mut tiers: Vec<Tier> = ENDING_TIERS
@@ -1389,10 +1390,9 @@ async fn zoomed_endings(
     params.push(("param_prefix", z.prefix.to_string()));
     let sql = format!(
         "SELECT intDiv(m, {{size:UInt64}}) % {{cells:UInt64}} AS cell, uniqExact(m) FROM \
-         (SELECT DISTINCT toUInt64(validCountNumber) % {{mod:UInt64}} AS m FROM post \
-          WHERE {} AND validCountNumber >= 0 AND authorUUID = {{me:String}}           AND threadId IN {{ending_threads:Array(UInt16)}}) \
-         WHERE intDiv(m, {{rest:UInt64}}) = {{prefix:UInt64}} GROUP BY cell FORMAT TSV",
-        b.sql
+         (SELECT DISTINCT toUInt64(e) % {{mod:UInt64}} AS m FROM count_ending \
+          WHERE {ROLLUP_WHERE} AND authorUUID = {{me:String}} AND threadId IN {{ending_threads:Array(UInt16)}}) \
+         WHERE intDiv(m, {{rest:UInt64}}) = {{prefix:UInt64}} GROUP BY cell FORMAT TSV"
     );
     let mut cells = vec![0; 10usize.pow(z.step())];
     for row in tsv(&run(http, cfg, sql, &params).await?) {

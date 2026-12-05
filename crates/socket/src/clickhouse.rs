@@ -57,6 +57,9 @@ const PARTNER_DAY_TABLE: &str = "CREATE TABLE IF NOT EXISTS partner_day (day Dat
 const COUNT_HOUR_TABLE: &str = "CREATE TABLE IF NOT EXISTS count_hour (hour DateTime('America/New_York'),     threadId UInt16, authorId UInt32, authorUUID LowCardinality(String), posts UInt32, counts UInt32, mistakes UInt32,     comments UInt32, v UInt64) ENGINE = ReplacingMergeTree(v) ORDER BY (hour, threadId, authorId)";
 const COUNT_MINUTE_TABLE: &str = "CREATE TABLE IF NOT EXISTS count_minute (minute UInt32, threadId UInt16,      authorUUID LowCardinality(String), counts UInt32, v UInt64) ENGINE = ReplacingMergeTree(v)      ORDER BY (authorUUID, minute, threadId)";
 
+const COUNT_ENDING_TABLE: &str = "CREATE TABLE IF NOT EXISTS count_ending (authorUUID LowCardinality(String),      threadId UInt16, e UInt32 CODEC(Delta, ZSTD(3))) ENGINE = ReplacingMergeTree ORDER BY (authorUUID, threadId, e)";
+pub const ENDING_MOD: i64 = 1_000_000;
+
 const MILESTONE_HOUR_TABLE: &str = "CREATE TABLE IF NOT EXISTS milestone_hour (hour DateTime('America/New_York'),      threadId UInt16, authorId UInt32, authorUUID LowCardinality(String), gets UInt32, assists UInt32,      palindromes UInt32, repdigits UInt32, seconds UInt32, odds UInt32, evens UInt32, bestSecond UInt32,      bestSecondAt UInt32, bestMinute UInt32, bestMinuteAt UInt32, v UInt64) ENGINE = ReplacingMergeTree(v)      ORDER BY (hour, threadId, authorId)";
 const MILESTONE_HOUR_COLUMNS: [&str; 6] = [
     "ALTER TABLE milestone_hour ADD COLUMN IF NOT EXISTS odds UInt32 AFTER seconds",
@@ -1204,7 +1207,79 @@ async fn create_rollups(c: &Client) -> Result<()> {
     }
     c.exec(crate::speed_records::SPEED_RECORD_TABLE, &[]).await?;
     c.exec(crate::replies::POST_REPLY_TABLE, &[]).await?;
+    c.exec(COUNT_ENDING_TABLE, &[]).await?;
     c.exec(SPLIT_AUTHOR_TABLE, &[]).await.map(|_| ())
+}
+
+pub fn ending_insert_sql(whole_thread: bool) -> String {
+    let only = if whole_thread { " AND threadId = {t:UInt16}" } else { "" };
+    let valid = Flag::IsCount.bit() | Flag::Valid.bit();
+    format!(
+        "INSERT INTO count_ending (authorUUID, threadId, e)          SELECT authorUUID, threadId, toUInt32(validCountNumber % {ENDING_MOD}) FROM post          WHERE bitAnd(flags, {valid}) = {valid} AND bitAnd(flags, {deleted}) = 0 AND validCountNumber >= 0          AND id > {{lo:UInt64}} AND id <= {{hi:UInt64}}{only}",
+        deleted = Flag::Deleted.bit(),
+    )
+}
+
+async fn single_id(c: &Client, sql: &str, params: &[(&str, &str)]) -> Result<Option<u64>> {
+    let body = c.exec(sql, params).await?;
+    Ok(tsv_rows(&body)
+        .next()
+        .map(|cols| num::<u64>(&cols, 0))
+        .filter(|id| *id > 0))
+}
+
+async fn refresh_endings(c: &Client, cursor: &mut Option<u64>, from_us: u64) -> Result<()> {
+    let lo = match *cursor {
+        Some(id) => id,
+        None => {
+            let from = from_us.to_string();
+            let first = single_id(
+                c,
+                "SELECT min(id) FROM post WHERE tsUs >= {from:UInt64} FORMAT TSV",
+                &[("param_from", &from)],
+            )
+            .await?;
+            let Some(first) = first else { return Ok(()) };
+            first - 1
+        }
+    };
+    let lo_text = lo.to_string();
+    let hi = single_id(
+        c,
+        "SELECT max(id) FROM post WHERE id > {lo:UInt64} FORMAT TSV",
+        &[("param_lo", &lo_text)],
+    )
+    .await?;
+    let Some(hi) = hi else {
+        *cursor = Some(lo);
+        return Ok(());
+    };
+    let hi_text = hi.to_string();
+    c.exec(
+        &ending_insert_sql(false),
+        &[("param_lo", &lo_text), ("param_hi", &hi_text)],
+    )
+    .await?;
+    *cursor = Some(hi);
+    Ok(())
+}
+
+async fn backfill_endings(c: &Client) -> Result<()> {
+    let threads = c
+        .exec("SELECT DISTINCT threadId FROM post ORDER BY threadId FORMAT TSV", &[])
+        .await?;
+    let hi = u64::MAX.to_string();
+    for cols in tsv_rows(&threads).collect::<Vec<_>>() {
+        let thread: u16 = num(&cols, 0);
+        let t = thread.to_string();
+        c.exec(
+            &ending_insert_sql(true),
+            &[("param_t", &t), ("param_lo", "0"), ("param_hi", &hi)],
+        )
+        .await?;
+        println!("thread {thread}: endings rebuilt");
+    }
+    Ok(())
 }
 
 async fn current_threads(
@@ -1238,6 +1313,7 @@ async fn rollups_loop(c: Client, mysql: cgg_core::MysqlConfig) {
     let mut pool: Option<MySqlPool> = None;
     let mut speed_cursors = crate::speed_records::Cursors::default();
     let mut reply_edges = crate::replies::Edges::default();
+    let mut ending_cursor: Option<u64> = None;
     loop {
         tick.tick().await;
         let from = yesterday_start_us();
@@ -1260,6 +1336,9 @@ async fn rollups_loop(c: Client, mysql: cgg_core::MysqlConfig) {
         if let Err(e) = crate::speed_records::refresh(&c, &threads, &mut speed_cursors).await {
             tracing::warn!("clickhouse: speed refresh: {e:#}");
         }
+        if let Err(e) = refresh_endings(&c, &mut ending_cursor, from).await {
+            tracing::warn!("clickhouse: ending refresh: {e:#}");
+        }
         if let Err(e) = crate::replies::refresh(&c, &mut reply_edges).await {
             tracing::warn!("clickhouse: reply refresh: {e:#}");
         }
@@ -1273,15 +1352,17 @@ pub enum RollupStage {
     Milestones,
     Speed,
     Replies,
+    Endings,
 }
 
 impl RollupStage {
-    const ALL: [RollupStage; 5] = [
+    const ALL: [RollupStage; 6] = [
         RollupStage::Counts,
         RollupStage::Splits,
         RollupStage::Milestones,
         RollupStage::Speed,
         RollupStage::Replies,
+        RollupStage::Endings,
     ];
 
     fn parse(name: &str) -> Result<RollupStage> {
@@ -1291,7 +1372,8 @@ impl RollupStage {
             "milestones" => RollupStage::Milestones,
             "speed" => RollupStage::Speed,
             "replies" => RollupStage::Replies,
-            _ => bail!("unknown rollup stage {name}: counts, splits, milestones, speed, replies"),
+            "endings" => RollupStage::Endings,
+            _ => bail!("unknown rollup stage {name}: counts, splits, milestones, speed, replies, endings"),
         })
     }
 }
@@ -1328,6 +1410,7 @@ pub async fn rollup_backfill_command(cfg: ClickhouseConfig, pool: MySqlPool, sta
             }
             RollupStage::Speed => crate::speed_records::rebuild(&c, &threads).await?,
             RollupStage::Replies => crate::replies::rebuild(&c).await?,
+            RollupStage::Endings => backfill_endings(&c).await?,
         }
     }
     println!("rollup backfill done");
