@@ -52,7 +52,7 @@ impl Ctx {
 
 type Case = for<'a> fn(&'a mut Ctx) -> Pin<Box<dyn Future<Output = Result<()>> + 'a>>;
 
-const THREADS: [ThreadSpec; 21] = [
+const THREADS: [ThreadSpec; 22] = [
     ThreadSpec {
         name: "main",
         allow_double_posts: false,
@@ -179,9 +179,15 @@ const THREADS: [ThreadSpec; 21] = [
         per_get: None,
         reset_on_mistakes: false,
     },
+    ThreadSpec {
+        name: "h_rollups",
+        allow_double_posts: false,
+        per_get: None,
+        reset_on_mistakes: false,
+    },
 ];
 
-const CASES: [(&str, Case); 26] = [
+const CASES: [(&str, Case); 27] = [
     ("counts_alternate_in_order", |c| Box::pin(counts_alternate_in_order(c))),
     ("wrong_count_is_rejected", |c| Box::pin(wrong_count_is_rejected(c))),
     ("double_post_is_rejected", |c| Box::pin(double_post_is_rejected(c))),
@@ -243,6 +249,9 @@ const CASES: [(&str, Case); 26] = [
     }),
     ("rob_reveals_nothing_to_watchers", |c| {
         Box::pin(rob_reveals_nothing_to_watchers(c))
+    }),
+    ("rollup_copies_and_boards_follow_counts", |c| {
+        Box::pin(rollup_copies_and_boards_follow_counts(c))
     }),
 ];
 
@@ -833,6 +842,51 @@ async fn clickhouse_matches_mysql(ctx: &mut Ctx) -> Result<()> {
     a.post("h_clickhouse", "7")?;
     a.own_post("7", WAIT).await?;
     clickhouse_agrees(ctx, &ch, 7, "after ClickHouse lost everything").await
+}
+
+async fn copy_differs(ch: &Clickhouse, table: &str, filled: bool) -> Result<Option<String>> {
+    let digest = |t: &str| format!("SELECT count(), groupBitXor(cityHash64(*)) FROM {t} FINAL FORMAT TSV");
+    let (source, copy) = (
+        ch.query(&digest(table)).await?,
+        ch.query(&digest(&format!("{table}_author"))).await?,
+    );
+    let empty = filled && source.starts_with("0\t");
+    Ok((source != copy || empty).then(|| format!("{table} {source} vs copy {copy}")))
+}
+
+async fn rollup_copies_and_boards_follow_counts(ctx: &mut Ctx) -> Result<()> {
+    let Some(url) = ctx.target.clickhouse_url.clone() else {
+        return Ok(());
+    };
+    let ch = Clickhouse::new(&url)?;
+    let mut a = ctx.watching(0, "h_rollups").await?;
+    let mut b = ctx.watching(1, "h_rollups").await?;
+    for n in 1..=6i64 {
+        let poster = if n % 2 == 1 { &mut a } else { &mut b };
+        let seen = post_and_see(poster, "h_rollups", &n.to_string()).await?;
+        ensure!(seen == (true, Some(n)), "count {n} came back as {seen:?}");
+    }
+    drop((a, b));
+    ctx.socket.kill_and_restart().await?;
+    let started = Instant::now();
+    for (table, filled) in [("count_hour", true), ("milestone_hour", false)] {
+        while let Some(diff) = copy_differs(&ch, table, filled).await? {
+            ensure!(started.elapsed() < WAIT * 4, "per-counter copy never caught up: {diff}");
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    }
+    let built = ctx.socket.run_command(&["clickhouse-rollups", "boards"]).await?;
+    ensure!(built.contains("period boards rebuilt"), "boards build said: {built}");
+    let meta = ch
+        .query("SELECT count(), countIf(upto = toDate(now('America/New_York'))) FROM board_meta FINAL FORMAT TSV")
+        .await?;
+    let mut cols = meta.trim().split('\t');
+    let (scopes, current) = (cols.next().unwrap_or("0"), cols.next().unwrap_or("-"));
+    ensure!(
+        scopes != "0" && scopes == current,
+        "board snapshot not current for every scope: {meta}"
+    );
+    Ok(())
 }
 
 async fn split_feed_refills_from_history(ctx: &mut Ctx) -> Result<()> {

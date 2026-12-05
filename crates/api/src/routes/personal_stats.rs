@@ -1,8 +1,10 @@
+pub(crate) mod boards;
+
 use crate::config::PostSearch;
 use crate::db;
 use crate::error::{ApiError, ApiResult};
 use crate::http::{JsonBody, Reply, reply};
-use crate::query::LIVE_HOURS;
+use crate::query::{LIVE_HOURS, MY_HOURS};
 use crate::routes::stats_query::{banned, ids_for, uuids_by_id};
 use crate::routes::thread::{VisibleThread, searchable_thread_ids, strings, viewer, visible_threads};
 use crate::search::{Params, number_array, run, string_array};
@@ -103,6 +105,14 @@ fn zone_start_us(day: NaiveDate) -> u64 {
         .map_or(0, |t| t.timestamp_micros().max(0) as u64)
 }
 
+fn eastern_minute(minute: u64) -> String {
+    i64::try_from(minute * 60)
+        .ok()
+        .and_then(|s| Utc.timestamp_opt(s, 0).single())
+        .map(|t| t.with_timezone(&New_York).format("%Y-%m-%d %H:%M:%S").to_string())
+        .unwrap_or_default()
+}
+
 fn today() -> NaiveDate {
     Utc::now().with_timezone(&New_York).date_naive()
 }
@@ -110,6 +120,7 @@ fn today() -> NaiveDate {
 struct Base {
     sql: String,
     params: Params,
+    snap: Option<String>,
 }
 
 fn base(threads: &[i64], excluded: &[String]) -> Base {
@@ -124,6 +135,7 @@ fn base(threads: &[i64], excluded: &[String]) -> Base {
             ("param_threads", number_array(threads)),
             ("param_excluded", string_array(excluded)),
         ],
+        snap: None,
     }
 }
 
@@ -140,8 +152,12 @@ async fn leaderboard(
     http: &reqwest::Client,
     cfg: &PostSearch,
     b: &Base,
-    from_us: Option<u64>,
+    grain: Grain,
 ) -> anyhow::Result<Vec<(String, u64)>> {
+    if let Some(key) = &b.snap {
+        return boards::board(http, cfg, b, key, grain, boards::current(grain)).await;
+    }
+    let from_us = (grain != Grain::All).then(|| zone_start_us(grain.current(today())));
     let mut params = b.params.clone();
     let since = match from_us {
         Some(us) => {
@@ -163,7 +179,7 @@ async fn days(http: &reqwest::Client, cfg: &PostSearch, b: &Base, me: &str) -> a
     let mut params = b.params.clone();
     params.push(("param_me", me.to_owned()));
     let sql = format!(
-        "SELECT toDate(hour) AS d, sum(counts) AS c FROM {LIVE_HOURS}          WHERE {ROLLUP_WHERE} AND authorUUID = {{me:String}} GROUP BY d HAVING c > 0 FORMAT TSV"
+        "SELECT toDate(hour) AS d, sum(counts) AS c FROM {MY_HOURS}          WHERE {ROLLUP_WHERE} AND authorUUID = {{me:String}} GROUP BY d HAVING c > 0 FORMAT TSV"
     );
     Ok(tsv(&run(http, cfg, sql, &params).await?)
         .into_iter()
@@ -179,6 +195,9 @@ async fn best_ranks(
     b: &Base,
     me: &str,
 ) -> anyhow::Result<Vec<(Grain, NaiveDate, u64)>> {
+    if let Some(key) = &b.snap {
+        return boards::best_ranks(http, cfg, b, key, me).await;
+    }
     let mut params = b.params.clone();
     params.push(("param_me", me.to_owned()));
     let per_grain = RANKED_GRAINS
@@ -223,6 +242,13 @@ fn moment(body: &str) -> Option<Moment> {
 }
 
 async fn top_minute(http: &reqwest::Client, cfg: &PostSearch, b: &Base, me: &str) -> anyhow::Result<Option<Moment>> {
+    if let Some(key) = &b.snap {
+        let found = boards::my_windows(http, cfg, b, key, me, &[1]).await?;
+        return Ok(found.first().map(|w| Moment {
+            start: w.start * 60,
+            count: w.best,
+        }));
+    }
     let mut params = b.params.clone();
     params.push(("param_me", me.to_owned()));
     let sql = format!(
@@ -237,7 +263,7 @@ async fn top_second(http: &reqwest::Client, cfg: &PostSearch, b: &Base, me: &str
     let mut params = b.params.clone();
     params.push(("param_me", me.to_owned()));
     let sql = format!(
-        "SELECT bestSecondAt AS t, bestSecond AS c FROM milestone_hour FINAL \
+        "SELECT bestSecondAt AS t, bestSecond AS c FROM milestone_hour_author FINAL \
          WHERE {ROLLUP_WHERE} AND authorUUID = {{me:String}} AND bestSecond > 0 \
          ORDER BY c DESC, t DESC LIMIT 1 FORMAT TSV"
     );
@@ -248,7 +274,7 @@ async fn top_hour(http: &reqwest::Client, cfg: &PostSearch, b: &Base, me: &str) 
     let mut params = b.params.clone();
     params.push(("param_me", me.to_owned()));
     let sql = format!(
-        "SELECT toUnixTimestamp(hour) AS t, sum(counts) AS c FROM {LIVE_HOURS}          WHERE {ROLLUP_WHERE} AND authorUUID = {{me:String}} GROUP BY t HAVING c > 0 ORDER BY c DESC, t DESC LIMIT 1 FORMAT TSV"
+        "SELECT toUnixTimestamp(hour) AS t, sum(counts) AS c FROM {MY_HOURS}          WHERE {ROLLUP_WHERE} AND authorUUID = {{me:String}} GROUP BY t HAVING c > 0 ORDER BY c DESC, t DESC LIMIT 1 FORMAT TSV"
     );
     Ok(tsv(&run(http, cfg, sql, &params).await?).first().and_then(|r| {
         Some(Moment {
@@ -281,23 +307,36 @@ async fn edge_counts(
 ) -> anyhow::Result<[Value; 2]> {
     let mut params = b.params.clone();
     params.push(("param_me", me.to_owned()));
+    let hours_sql = format!(
+        "SELECT toUInt64(toUnixTimestamp(h)), groupUniqArray(t) FROM (SELECT hour AS h, threadId AS t, \
+         min(hour) OVER () AS lo, max(hour) OVER () AS hi FROM {MY_HOURS} WHERE {ROLLUP_WHERE} \
+         AND authorUUID = {{me:String}} AND counts > 0) WHERE h = lo OR h = hi GROUP BY h ORDER BY h FORMAT TSV"
+    );
+    let hours: Vec<(u64, String)> = tsv(&run(http, cfg, hours_sql, &params).await?)
+        .into_iter()
+        .filter_map(|r| Some((r.first()?.parse().ok()?, r.get(1)?.to_string())))
+        .collect();
+    let (Some(first), Some(last)) = (hours.first(), hours.last()) else {
+        return Ok([Value::Null, Value::Null]);
+    };
+    params.push(("param_first_hour", first.0.to_string()));
+    params.push(("param_first_threads", first.1.clone()));
+    params.push(("param_last_hour", last.0.to_string()));
+    params.push(("param_last_threads", last.1.clone()));
     let pick = |order: &str, edge: &str, first: u8| {
-        let hour = format!(
-            "(SELECT toUInt64(toUnixTimestamp({edge}If(hour, counts > 0))) FROM {LIVE_HOURS} \
-             WHERE {ROLLUP_WHERE} AND authorUUID = {{me:String}})"
-        );
         format!(
             "(SELECT tsUs, uuidRest, bitAnd(flags, {raw}) != 0, uuidRaw, thread, {first} FROM post \
-             WHERE {base} AND authorUUID = {{me:String}} AND tsUs >= {hour} * 1000000 \
-             AND tsUs < ({hour} + 3600) * 1000000 ORDER BY tsUs {order} LIMIT 1)",
+             WHERE {base} AND threadId IN {{{edge}_threads:Array(UInt16)}} AND authorUUID = {{me:String}} \
+             AND tsUs >= {{{edge}_hour:UInt64}} * 1000000 AND tsUs < ({{{edge}_hour:UInt64}} + 3600) * 1000000 \
+             ORDER BY tsUs {order} LIMIT 1)",
             raw = Flag::UuidRaw.bit(),
             base = b.sql,
         )
     };
     let sql = format!(
         "{} UNION ALL {} FORMAT TSV",
-        pick("ASC", "min", 1),
-        pick("DESC", "max", 0)
+        pick("ASC", "first", 1),
+        pick("DESC", "last", 0)
     );
     let body = run(http, cfg, sql, &params).await?;
     let mut out = [Value::Null, Value::Null];
@@ -336,7 +375,7 @@ async fn activity(http: &reqwest::Client, cfg: &PostSearch, b: &Base, me: &str) 
     let mut params = b.params.clone();
     params.push(("param_me", me.to_owned()));
     let sql = format!(
-        "SELECT sum(posts), sum(counts), sum(mistakes), uniqExactIf(toDate(hour), counts > 0),          toString(minIf(toDate(hour), counts > 0)), toString(maxIf(toDate(hour), counts > 0)) FROM {LIVE_HOURS}          WHERE {ROLLUP_WHERE} AND authorUUID = {{me:String}} FORMAT TSV"
+        "SELECT sum(posts), sum(counts), sum(mistakes), uniqExactIf(toDate(hour), counts > 0),          toString(minIf(toDate(hour), counts > 0)), toString(maxIf(toDate(hour), counts > 0)) FROM {MY_HOURS}          WHERE {ROLLUP_WHERE} AND authorUUID = {{me:String}} FORMAT TSV"
     );
     let body = run(http, cfg, sql, &params).await?;
     let Some(r) = tsv(&body).into_iter().next() else {
@@ -358,7 +397,7 @@ async fn hours_of_day(http: &reqwest::Client, cfg: &PostSearch, b: &Base, me: &s
     let mut params = b.params.clone();
     params.push(("param_me", me.to_owned()));
     let sql = format!(
-        "SELECT toHour(hour) AS h, sum(counts) FROM {LIVE_HOURS}          WHERE {ROLLUP_WHERE} AND authorUUID = {{me:String}} GROUP BY h FORMAT TSV"
+        "SELECT toHour(hour) AS h, sum(counts) FROM {MY_HOURS}          WHERE {ROLLUP_WHERE} AND authorUUID = {{me:String}} GROUP BY h FORMAT TSV"
     );
     let mut out = vec![0u64; 24];
     for r in tsv(&run(http, cfg, sql, &params).await?) {
@@ -383,6 +422,26 @@ fn moment_json(m: Option<Moment>) -> Value {
     })
 }
 
+type MineSummary = (Vec<(NaiveDate, u64)>, u64, Vec<i64>);
+
+fn mine_summary(mine: &[(i64, NaiveDate, u64)], doubles: &[i64]) -> MineSummary {
+    let mut days: HashMap<NaiveDate, u64> = HashMap::new();
+    let mut doubled = 0;
+    let mut counted: Vec<i64> = Vec::new();
+    for (thread, day, c) in mine {
+        *days.entry(*day).or_default() += c;
+        if doubles.contains(thread) {
+            doubled += c;
+        }
+        if *c > 0 && !counted.contains(thread) {
+            counted.push(*thread);
+        }
+    }
+    let mut days: Vec<(NaiveDate, u64)> = days.into_iter().filter(|(_, c)| *c > 0).collect();
+    days.sort_unstable();
+    (days, doubled, counted)
+}
+
 async fn counts_in(
     http: &reqwest::Client,
     cfg: &PostSearch,
@@ -394,7 +453,7 @@ async fn counts_in(
     params.push(("param_me", me.to_owned()));
     params.push(("param_only", number_array(threads)));
     let sql = format!(
-        "SELECT sum(counts) FROM {LIVE_HOURS} WHERE {ROLLUP_WHERE} AND authorUUID = {{me:String}}          AND threadId IN {{only:Array(UInt16)}} FORMAT TSV"
+        "SELECT sum(counts) FROM {MY_HOURS} WHERE {ROLLUP_WHERE} AND authorUUID = {{me:String}}          AND threadId IN {{only:Array(UInt16)}} FORMAT TSV"
     );
     Ok(run(http, cfg, sql, &params).await?.trim().parse().unwrap_or(0))
 }
@@ -403,7 +462,7 @@ async fn counted_threads(http: &reqwest::Client, cfg: &PostSearch, b: &Base, me:
     let mut params = b.params.clone();
     params.push(("param_me", me.to_owned()));
     let sql = format!(
-        "SELECT DISTINCT threadId FROM {LIVE_HOURS} WHERE {ROLLUP_WHERE} AND authorUUID = {{me:String}} AND counts > 0 FORMAT TSV"
+        "SELECT DISTINCT threadId FROM {MY_HOURS} WHERE {ROLLUP_WHERE} AND authorUUID = {{me:String}} AND counts > 0 FORMAT TSV"
     );
     Ok(tsv(&run(http, cfg, sql, &params).await?)
         .into_iter()
@@ -507,8 +566,9 @@ async fn day_hours(
 ) -> anyhow::Result<Vec<(NaiveDate, u32, u64)>> {
     let mut params = b.params.clone();
     let mine = author_clause(&mut params, me);
+    let hours = if me.is_some() { MY_HOURS } else { LIVE_HOURS };
     let sql = format!(
-        "SELECT toDate(hour) AS d, toHour(hour) AS h, sum(counts) AS c FROM {LIVE_HOURS} \
+        "SELECT toDate(hour) AS d, toHour(hour) AS h, sum(counts) AS c FROM {hours} \
          WHERE {ROLLUP_WHERE}{mine} GROUP BY d, h HAVING c > 0 FORMAT TSV"
     );
     Ok(tsv(&run(http, cfg, sql, &params).await?)
@@ -820,26 +880,21 @@ async fn personal(State(state): State<AppState>, MaybeUser(user): MaybeUser, bod
     let viewer = viewer(&state, user.as_ref()).await?;
     let visible = visible_threads(&state, viewer.as_ref()).await?;
     let threads = searchable_thread_ids(&visible, &strings(body.get("threads")));
-    let excluded: Vec<String> = banned(&state).await?.iter().filter(|u| **u != me).cloned().collect();
+    let all_banned = banned(&state).await?;
+    let excluded: Vec<String> = all_banned.iter().filter(|u| **u != me).cloned().collect();
     let key = format!("{me}|{threads:?}|{}", today());
     if let Some(hit) = cached(&key) {
         return Ok(reply((*hit).clone()));
     }
-    let b = base(&threads, &excluded);
     let http = &state.http;
-    let day = today();
+    let b = Base {
+        snap: boards::usable(http, &cfg, &threads, &all_banned, Some(&me)).await,
+        ..base(&threads, &excluded)
+    };
     let failed = |e: anyhow::Error| {
         tracing::warn!("personal stats: {e:#}");
         ApiError::bare(StatusCode::SERVICE_UNAVAILABLE)
     };
-    let (all, week, month) = tokio::try_join!(
-        leaderboard(http, &cfg, &b, None),
-        leaderboard(http, &cfg, &b, Some(zone_start_us(week_start(day)))),
-        leaderboard(http, &cfg, &b, Some(zone_start_us(first_of_month(day)))),
-    )
-    .map_err(failed)?;
-    let (per_day, ranks) =
-        tokio::try_join!(days(http, &cfg, &b, &me), best_ranks(http, &cfg, &b, &me)).map_err(failed)?;
     let me_id = ids_for(&state, std::slice::from_ref(&me)).await?.first().copied();
     let excluded_ids = ids_for(&state, &excluded).await?;
     let top_partners = async {
@@ -849,12 +904,31 @@ async fn personal(State(state): State<AppState>, MaybeUser(user): MaybeUser, bod
         }
     };
     let double_threads = ending_threads(&visible, &threads, true);
-    let (top, double_counts, counted) = tokio::try_join!(
-        top_partners,
-        counts_in(http, &cfg, &b, &me, &double_threads),
-        counted_threads(http, &cfg, &b, &me)
-    )
-    .map_err(failed)?;
+    let (all, week, month, per_day, ranks, top, double_counts, counted) = match &b.snap {
+        Some(key) => {
+            let (o, top) =
+                tokio::try_join!(boards::overview(http, &cfg, &b, key, &me), top_partners).map_err(failed)?;
+            let (per_day, double_counts, counted) = mine_summary(&o.mine, &double_threads);
+            (o.all, o.week, o.month, per_day, o.ranks, top, double_counts, counted)
+        }
+        None => {
+            let (all, week, month) = tokio::try_join!(
+                leaderboard(http, &cfg, &b, Grain::All),
+                leaderboard(http, &cfg, &b, Grain::Week),
+                leaderboard(http, &cfg, &b, Grain::Month),
+            )
+            .map_err(failed)?;
+            let (per_day, ranks) =
+                tokio::try_join!(days(http, &cfg, &b, &me), best_ranks(http, &cfg, &b, &me)).map_err(failed)?;
+            let (top, double_counts, counted) = tokio::try_join!(
+                top_partners,
+                counts_in(http, &cfg, &b, &me, &double_threads),
+                counted_threads(http, &cfg, &b, &me)
+            )
+            .map_err(failed)?;
+            (all, week, month, per_day, ranks, top, double_counts, counted)
+        }
+    };
     let threads_total = visible.iter().filter(|t| t.counting && threads.contains(&t.id)).count();
     let missing: Vec<Value> = missing_threads(&visible, &threads, &counted)
         .into_iter()
@@ -989,6 +1063,14 @@ async fn period_board(
     grain: Grain,
     key: NaiveDate,
 ) -> anyhow::Result<Vec<(String, u64)>> {
+    if let Some(snap) = &b.snap {
+        let period = if grain == Grain::All {
+            boards::current(grain)
+        } else {
+            key
+        };
+        return boards::board(http, cfg, b, snap, grain, period).await;
+    }
     let mut params = b.params.clone();
     params.push(("param_key", key.to_string()));
     let only = if grain == Grain::All {
@@ -1051,7 +1133,7 @@ impl Rolling {
         let me = if only_me { " AND authorUUID = {me:String}" } else { "" };
         let back = self.minutes - 1;
         format!(
-            "SELECT a, max(r) AS best, toString(toDateTime((argMax(t, r) - {back}) * 60, 'America/New_York')) AS k              FROM (SELECT authorUUID AS a, minute AS t, sum(counts) OVER (PARTITION BY authorUUID ORDER BY minute              RANGE BETWEEN {back} PRECEDING AND CURRENT ROW) AS r FROM count_minute FINAL              WHERE {ROLLUP_WHERE}{me} AND counts > 0) GROUP BY a"
+            "SELECT a, max(r) AS best, toString(toDateTime((argMin(t, (-toInt64(r), t)) - {back}) * 60, 'America/New_York')) AS k              FROM (SELECT authorUUID AS a, minute AS t, sum(counts) OVER (PARTITION BY authorUUID ORDER BY minute              RANGE BETWEEN {back} PRECEDING AND CURRENT ROW) AS r FROM count_minute FINAL              WHERE {ROLLUP_WHERE}{me} AND counts > 0) GROUP BY a"
         )
     }
 }
@@ -1062,6 +1144,9 @@ async fn rolling_board(
     b: &Base,
     span: Rolling,
 ) -> anyhow::Result<Vec<(String, u64, String)>> {
+    if let Some(key) = &b.snap {
+        return boards::window_board(http, cfg, b, key, span.minutes).await;
+    }
     let sql = format!(
         "{} ORDER BY best DESC, a LIMIT {LEADERBOARD_MAX} FORMAT TSV",
         span.best_sql(false)
@@ -1078,6 +1163,17 @@ async fn my_rolling(
     b: &Base,
     me: &str,
 ) -> anyhow::Result<Vec<(&'static str, u64, String)>> {
+    if let Some(key) = &b.snap {
+        let spans: Vec<u32> = ROLLING.iter().map(|r| r.minutes).collect();
+        let found = boards::my_windows(http, cfg, b, key, me, &spans).await?;
+        return Ok(ROLLING
+            .iter()
+            .filter_map(|r| {
+                let w = found.iter().find(|w| w.span == r.minutes)?;
+                Some((r.name, w.best, eastern_minute(w.start)))
+            })
+            .collect());
+    }
     let mut params = b.params.clone();
     params.push(("param_me", me.to_owned()));
     let sql = format!(
@@ -1110,16 +1206,16 @@ async fn ratio_trend(
     params.push(("param_doubles", number_array(doubles)));
     let (source, part, total) = match which {
         "double" => (
-            LIVE_HOURS,
+            MY_HOURS,
             "sumIf(counts, threadId IN {doubles:Array(UInt16)})",
             "sum(counts)",
         ),
         "odd" => (
-            "(SELECT * FROM milestone_hour FINAL)",
+            "(SELECT * FROM milestone_hour_author FINAL)",
             "sum(odds)",
             "sum(odds) + sum(evens)",
         ),
-        _ => (LIVE_HOURS, "sum(counts)", "sum(counts) + sum(mistakes)"),
+        _ => (MY_HOURS, "sum(counts)", "sum(counts) + sum(mistakes)"),
     };
     let sql = format!(
         "SELECT toString(toStartOfMonth(hour)) AS m, {part} AS p, {total} AS t FROM {source}          WHERE {ROLLUP_WHERE} AND authorUUID = {{me:String}} GROUP BY m HAVING t > 0 ORDER BY m FORMAT TSV"
@@ -1148,9 +1244,13 @@ async fn best_of_board(
     cfg: &PostSearch,
     b: &Base,
     bucket: &str,
+    grain: Option<Grain>,
 ) -> anyhow::Result<Vec<(String, u64, String)>> {
+    if let (Some(key), Some(g)) = (&b.snap, grain.filter(|g| *g != Grain::All)) {
+        return boards::best_of(http, cfg, b, key, g).await;
+    }
     let sql = format!(
-        "SELECT a, max(c) AS best, toString(argMax(p, c)) FROM (SELECT {bucket} AS p, authorUUID AS a, sum(counts) AS c          FROM {LIVE_HOURS} WHERE {ROLLUP_WHERE} GROUP BY p, a HAVING c > 0)          GROUP BY a ORDER BY best DESC, a LIMIT {LEADERBOARD_MAX} FORMAT TSV"
+        "SELECT a, max(c) AS best, toString(argMax(p, (c, p))) FROM (SELECT {bucket} AS p, authorUUID AS a, sum(counts) AS c          FROM {LIVE_HOURS} WHERE {ROLLUP_WHERE} GROUP BY p, a HAVING c > 0)          GROUP BY a ORDER BY best DESC, a LIMIT {LEADERBOARD_MAX} FORMAT TSV"
     );
     Ok(tsv(&run(http, cfg, sql, &b.params).await?)
         .into_iter()
@@ -1165,6 +1265,20 @@ async fn rank_history(
     grain: Grain,
     me: &str,
 ) -> anyhow::Result<Vec<(String, u64, u64)>> {
+    if let Some(key) = &b.snap {
+        let rows = boards::rank_history(http, cfg, b, key, grain, me).await?;
+        return Ok(rows
+            .into_iter()
+            .map(|(k, r, c)| {
+                let text = if grain == Grain::All {
+                    k.to_string()
+                } else {
+                    grain.key_text(k)
+                };
+                (text, r, c)
+            })
+            .collect());
+    }
     let mut params = b.params.clone();
     params.push(("param_me", me.to_owned()));
     let per_author = match grain {
@@ -1271,7 +1385,7 @@ async fn daily_history(http: &reqwest::Client, cfg: &PostSearch, b: &Base, me: &
     let mut params = b.params.clone();
     params.push(("param_me", me.to_owned()));
     let sql = format!(
-        "SELECT toString(toDate(hour)) AS d, sum(counts), sum(mistakes) FROM {LIVE_HOURS}          WHERE {ROLLUP_WHERE} AND authorUUID = {{me:String}} GROUP BY d HAVING sum(posts) > 0 ORDER BY d FORMAT TSV"
+        "SELECT toString(toDate(hour)) AS d, sum(counts), sum(mistakes) FROM {MY_HOURS}          WHERE {ROLLUP_WHERE} AND authorUUID = {{me:String}} GROUP BY d HAVING sum(posts) > 0 ORDER BY d FORMAT TSV"
     );
     Ok(tsv(&run(http, cfg, sql, &params).await?)
         .into_iter()
@@ -1502,7 +1616,8 @@ async fn detail(State(state): State<AppState>, MaybeUser(user): MaybeUser, body:
     let viewer = viewer(&state, user.as_ref()).await?;
     let visible = visible_threads(&state, viewer.as_ref()).await?;
     let threads = searchable_thread_ids(&visible, &strings(body.get("threads")));
-    let excluded: Vec<String> = banned(&state).await?.iter().filter(|u| **u != me).cloned().collect();
+    let all_banned = banned(&state).await?;
+    let excluded: Vec<String> = all_banned.iter().filter(|u| **u != me).cloned().collect();
     let kind = body.str("kind").unwrap_or_default().to_owned();
     let grain = Grain::parse(body.str("grain"));
     let key = body.str("key").and_then(Grain::parse_key);
@@ -1526,8 +1641,17 @@ async fn detail(State(state): State<AppState>, MaybeUser(user): MaybeUser, body:
     if let Some(hit) = cached(&cache_key) {
         return Ok(reply((*hit).clone()));
     }
-    let b = base(&threads, &excluded);
     let http = &state.http;
+    let snap = match kind.as_str() {
+        "board" | "bests" | "ranks" | "rolling" | "moments" => {
+            boards::usable(http, &cfg, &threads, &all_banned, Some(&me)).await
+        }
+        _ => None,
+    };
+    let b = Base {
+        snap,
+        ..base(&threads, &excluded)
+    };
     let failed = |e: anyhow::Error| {
         tracing::warn!("personal detail: {e:#}");
         ApiError::bare(StatusCode::SERVICE_UNAVAILABLE)
@@ -1552,7 +1676,9 @@ async fn detail(State(state): State<AppState>, MaybeUser(user): MaybeUser, body:
                 _ if span == "minute" || span == "second" => {
                     moment_board(http, &cfg, &b, span == "second").await.map_err(failed)?
                 }
-                (Some(bucket), _) => best_of_board(http, &cfg, &b, bucket).await.map_err(failed)?,
+                (Some(bucket), _) => best_of_board(http, &cfg, &b, bucket, Grain::parse(Some(span)))
+                    .await
+                    .map_err(failed)?,
                 (None, Some(rolling)) => rolling_board(http, &cfg, &b, rolling).await.map_err(failed)?,
                 (None, None) => return Err(ApiError::bad_request("unknown span.")),
             };

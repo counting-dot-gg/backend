@@ -1000,6 +1000,7 @@ impl Sink {
         ));
         tokio::spawn(rollups_loop(client.clone(), self.mysql.clone()));
         tokio::spawn(crate::grids::nightly(client.clone(), self.mysql.clone()));
+        tokio::spawn(crate::boards::nightly(client.clone(), self.mysql.clone()));
         let pool = self.connect().await;
         let mut start = self.start;
         let mut checkpoint = self.checkpoint.clone();
@@ -1182,6 +1183,61 @@ async fn refresh_rollups(c: &Client, from_us: u64, thread: Option<u16>) -> Resul
     refresh_counts(c, from_us, thread).await
 }
 
+const BY_AUTHOR: [(&str, &str); 2] = [
+    ("count_hour_author", "count_hour"),
+    ("milestone_hour_author", "milestone_hour"),
+];
+
+async fn table_exists(c: &Client, table: &str) -> Result<bool> {
+    Ok(c.exec(&format!("EXISTS TABLE {table} FORMAT TSV"), &[]).await?.trim() == "1")
+}
+
+async fn copy_by_author(c: &Client, table: &str, source: &str) -> Result<()> {
+    c.exec(&format!("INSERT INTO {table} SELECT * FROM {source} FINAL"), &[])
+        .await
+        .map(|_| ())
+}
+
+async fn create_by_author(c: &Client) {
+    for (table, source) in BY_AUTHOR {
+        if let Err(e) = create_copy(c, table, source).await {
+            tracing::warn!("clickhouse: {table}: {e:#}");
+            let _ = c.exec(&format!("DROP VIEW IF EXISTS {table}_mv"), &[]).await;
+            let _ = c.exec(&format!("DROP TABLE IF EXISTS {table}"), &[]).await;
+        }
+    }
+}
+
+async fn create_copy(c: &Client, table: &str, source: &str) -> Result<()> {
+    let fresh = !table_exists(c, table).await?;
+    c.exec(
+        &format!(
+            "CREATE TABLE IF NOT EXISTS {table} AS {source} \
+             ENGINE = ReplacingMergeTree(v) ORDER BY (authorUUID, threadId, hour, authorId)"
+        ),
+        &[],
+    )
+    .await?;
+    c.exec(
+        &format!("CREATE MATERIALIZED VIEW IF NOT EXISTS {table}_mv TO {table} AS SELECT * FROM {source}"),
+        &[],
+    )
+    .await?;
+    if fresh {
+        copy_by_author(c, table, source).await?;
+    }
+    Ok(())
+}
+
+async fn rebuild_by_author(c: &Client) -> Result<()> {
+    for (table, source) in BY_AUTHOR {
+        c.exec(&format!("TRUNCATE TABLE {table}"), &[]).await?;
+        copy_by_author(c, table, source).await?;
+        println!("{table} rebuilt");
+    }
+    Ok(())
+}
+
 async fn create_rollups(c: &Client) -> Result<()> {
     c.exec(PARTNER_DAY_TABLE, &[]).await?;
     c.exec(COUNT_HOUR_TABLE, &[]).await?;
@@ -1198,7 +1254,13 @@ async fn create_rollups(c: &Client) -> Result<()> {
     c.exec(crate::replies::POST_REPLY_TABLE, &[]).await?;
     c.exec(ENDING_SEEN_TABLE, &[]).await?;
     c.exec(crate::grids::ENDING_GRID_TABLE, &[]).await?;
-    c.exec(SPLIT_AUTHOR_TABLE, &[]).await.map(|_| ())
+    c.exec(crate::boards::PERIOD_COUNT_TABLE, &[]).await?;
+    c.exec(crate::boards::BOARD_META_TABLE, &[]).await?;
+    c.exec(crate::boards::ROLLING_BEST_TABLE, &[]).await?;
+    c.exec(crate::boards::HOUR_BEST_TABLE, &[]).await?;
+    c.exec(SPLIT_AUTHOR_TABLE, &[]).await?;
+    create_by_author(c).await;
+    Ok(())
 }
 
 pub fn ending_insert_sql(whole_thread: bool) -> String {
@@ -1351,10 +1413,12 @@ pub enum RollupStage {
     Endings,
     Snapshots,
     Grids,
+    Authors,
+    Boards,
 }
 
 impl RollupStage {
-    const ALL: [RollupStage; 8] = [
+    const ALL: [RollupStage; 10] = [
         RollupStage::Counts,
         RollupStage::Splits,
         RollupStage::Milestones,
@@ -1363,6 +1427,8 @@ impl RollupStage {
         RollupStage::Endings,
         RollupStage::Snapshots,
         RollupStage::Grids,
+        RollupStage::Authors,
+        RollupStage::Boards,
     ];
 
     fn parse(name: &str) -> Result<RollupStage> {
@@ -1375,8 +1441,10 @@ impl RollupStage {
             "endings" => RollupStage::Endings,
             "snapshots" => RollupStage::Snapshots,
             "grids" => RollupStage::Grids,
+            "authors" => RollupStage::Authors,
+            "boards" => RollupStage::Boards,
             _ => bail!(
-                "unknown rollup stage {name}: counts, splits, milestones, speed, replies, endings, snapshots, grids"
+                "unknown rollup stage {name}: counts, splits, milestones, speed, replies, endings, snapshots, grids, authors, boards"
             ),
         })
     }
@@ -1423,6 +1491,11 @@ pub async fn rollup_backfill_command(cfg: ClickhouseConfig, pool: MySqlPool, sta
             RollupStage::Grids => {
                 let n = crate::grids::build(&c, &pool, true).await?;
                 println!("ending grids rebuilt for {n} counters");
+            }
+            RollupStage::Authors => rebuild_by_author(&c).await?,
+            RollupStage::Boards => {
+                let n = crate::boards::build(&c, &pool).await?;
+                println!("period boards rebuilt for {n} scopes");
             }
         }
     }

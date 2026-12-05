@@ -691,14 +691,23 @@ fn partner_sql(q: &Query, top_only: bool) -> (String, Params) {
     )
 }
 
-pub const LIVE_HOURS: &str = concat!(
-    "(SELECT hour, threadId, authorId, authorUUID, posts, counts, mistakes, comments FROM count_hour FINAL ",
+macro_rules! live_hours {
+    ($table:literal) => {
+        concat!(
+    "(SELECT hour, threadId, authorId, authorUUID, posts, counts, mistakes, comments FROM ",
+    $table,
+    " FINAL ",
     "WHERE hour < (SELECT toStartOfHour(toDateTime(intDiv(max(v), 1000), 'America/New_York')) FROM count_hour) ",
     "UNION ALL SELECT toStartOfHour(toDateTime(intDiv(tsUs, 1000000), 'America/New_York')) AS hour, threadId, authorId, ",
     "authorUUID, toUInt32(1) AS posts, toUInt32(bitAnd(flags, 5) = 5) AS counts, toUInt32(bitAnd(flags, 5) = 1) AS mistakes, ",
     "toUInt32(bitAnd(flags, 16) != 0) AS comments FROM post WHERE bitAnd(flags, 64) = 0 ",
     "AND tsUs >= toUInt64(toUnixTimestamp((SELECT toStartOfHour(toDateTime(intDiv(max(v), 1000), 'America/New_York')) FROM count_hour))) * 1000000)"
-);
+)
+    };
+}
+
+pub const LIVE_HOURS: &str = live_hours!("count_hour");
+pub const MY_HOURS: &str = live_hours!("count_hour_author");
 const ZONE_HOUR: &str = "toStartOfHour(toDateTime(intDiv({{}:UInt64}, 1000000), 'America/New_York'))";
 
 fn rollup_measure(m: Measure) -> Option<&'static str> {

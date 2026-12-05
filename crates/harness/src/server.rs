@@ -176,6 +176,43 @@ impl Socket {
     pub fn log_path(&self) -> PathBuf {
         self.workdir.join("socket.log")
     }
+
+    pub async fn run_command(&self, args: &[&str]) -> Result<String> {
+        let mut cmd = Command::new(&self.bin);
+        cmd.args(args).current_dir(&self.workdir);
+        with_target_env(&mut cmd, &self.target, &self.workdir);
+        let out = cmd.output().await?;
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        if !out.status.success() {
+            bail!("{} failed: {text}", args.join(" "));
+        }
+        Ok(text)
+    }
+}
+
+fn with_target_env(cmd: &mut Command, target: &Target, workdir: &Path) {
+    let m = &target.mysql;
+    cmd.env_clear()
+        .envs(std::env::vars().filter(|(k, _)| is_os_variable(k)))
+        .env("MYSQL_DB_HOST", &m.host)
+        .env("MYSQL_DB_PORT", m.port.to_string())
+        .env("MYSQL_DB_USERNAME", &m.user)
+        .env("MYSQL_DB_PASSWORD", &m.password)
+        .env("MYSQL_DB_DATABASE", &m.database)
+        .env("REDIS_URL", &target.redis_url)
+        .env("COOKIE_SECRET", &target.cookie_secret)
+        .env("WAL_DIR", workdir.join("wal"))
+        .envs(target.clickhouse_url.iter().flat_map(|url| {
+            [
+                ("CLICKHOUSE_URL", url.as_str()),
+                ("CLICKHOUSE_DATABASE", crate::env::CLICKHOUSE_DATABASE),
+                ("CLICKHOUSE_FLUSH_MS", "100"),
+            ]
+        }));
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -193,7 +230,6 @@ fn spawn(
         .create(true)
         .append(true)
         .open(workdir.join("socket.log"))?;
-    let m = &target.mysql;
     let mut cmd = match launcher {
         Some(launcher) => {
             let mut c = Command::new("node");
@@ -202,21 +238,12 @@ fn spawn(
         }
         None => Command::new(bin),
     };
-    cmd.current_dir(workdir)
-        .env_clear()
-        .envs(std::env::vars().filter(|(k, _)| is_os_variable(k)))
-        .env("MYSQL_DB_HOST", &m.host)
-        .env("MYSQL_DB_PORT", m.port.to_string())
-        .env("MYSQL_DB_USERNAME", &m.user)
-        .env("MYSQL_DB_PASSWORD", &m.password)
-        .env("MYSQL_DB_DATABASE", &m.database)
-        .env("REDIS_URL", &target.redis_url)
-        .env("COOKIE_SECRET", &target.cookie_secret)
-        .env("SOCKET_PORT", port.to_string())
+    cmd.current_dir(workdir);
+    with_target_env(&mut cmd, target, workdir);
+    cmd.env("SOCKET_PORT", port.to_string())
         .env("WEBSOCKET_APP_PORT", nest_port.to_string())
         .env("BOT_PORT", free_port()?.to_string())
         .env("STATS_PORT", free_port()?.to_string())
-        .env("WAL_DIR", workdir.join("wal"))
         .env("RATE_LIMITS", if rate_limits { "on" } else { "off" })
         .env("HOST_URL", crate::env::SITE_ORIGIN)
         .env("TRUST_PROXY_HOPS", "1")
@@ -224,13 +251,6 @@ fn spawn(
             "RUST_LOG",
             std::env::var("HARNESS_SOCKET_LOG").unwrap_or_else(|_| "warn".into()),
         )
-        .envs(target.clickhouse_url.iter().flat_map(|url| {
-            [
-                ("CLICKHOUSE_URL", url.as_str()),
-                ("CLICKHOUSE_DATABASE", crate::env::CLICKHOUSE_DATABASE),
-                ("CLICKHOUSE_FLUSH_MS", "100"),
-            ]
-        }))
         .envs(extra_env.iter().map(|(k, v)| (k, v)))
         .stdout(Stdio::from(log.try_clone()?))
         .stderr(Stdio::from(log))

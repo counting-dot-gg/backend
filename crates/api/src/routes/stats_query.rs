@@ -494,6 +494,37 @@ impl Grain {
     }
 }
 
+fn eastern_today() -> String {
+    chrono::Utc::now()
+        .with_timezone(&chrono_tz::America::New_York)
+        .date_naive()
+        .to_string()
+}
+
+const TODAY_HOURS: &str = "hour >= toDateTime({cut:Date}, 'America/New_York')";
+
+impl Grain {
+    fn snapshot_sql(self) -> String {
+        let today = format!(
+            "SELECT authorUUID AS a, {key} AS k, sum(counts) AS c FROM {} WHERE {PEOPLE} AND {TODAY_HOURS} \
+             GROUP BY a, k HAVING c > 0",
+            query::LIVE_HOURS,
+            key = if self == Self::Hour { "hour" } else { "toDate(hour)" },
+        );
+        let stored = if self == Self::Hour {
+            "SELECT authorUUID AS a, toDateTime(at, 'America/New_York') AS k, best AS c, hours AS n FROM hour_best \
+             WHERE threads = {key:String} AND authorUUID NOT IN {excluded:Array(String)}"
+        } else {
+            "SELECT authorUUID AS a, period AS k, c, 1 AS n FROM period_count WHERE threads = {key:String} AND grain = 1 \
+             AND period < {cut:Date} AND authorUUID NOT IN {excluded:Array(String)}"
+        };
+        format!(
+            "SELECT a, max(c), toString(argMax(k, (c, k))), sum(n) FROM ({stored} UNION ALL SELECT a, k, c, 1 AS n FROM ({today})) \
+             GROUP BY a ORDER BY max(c) DESC, a FORMAT TSV"
+        )
+    }
+}
+
 pub(crate) fn all_time_moment_sql(seconds: bool) -> String {
     let whole = Span { from: None, to: None };
     if seconds {
@@ -568,11 +599,26 @@ async fn best_days(State(state): State<AppState>, MaybeUser(user): MaybeUser, bo
     let Some(ch) = state.cfg.stats_query.clone() else {
         return Err(ApiError::bare(StatusCode::SERVICE_UNAVAILABLE));
     };
-    let Some(b) = board(&state, user.as_ref(), &body).await? else {
+    let Some(mut b) = board(&state, user.as_ref(), &body).await? else {
         return Ok(reply(json!({ "rows": [], "counters": [] })));
     };
     let grain = Grain::parse(body.str("grain"));
-    let sql = grain.sql(&b.span);
+    let whole = b.span.from.is_none() && b.span.to.is_none() && !include_banned(&body);
+    let snap = match grain {
+        Grain::Day | Grain::Hour if whole => {
+            let banned = banned(&state).await?;
+            crate::routes::personal_stats::boards::usable(&state.http, &ch, &b.threads, &banned, None).await
+        }
+        _ => None,
+    };
+    let sql = match snap {
+        Some(key) => {
+            b.params.push(("param_key", key));
+            b.params.push(("param_cut", eastern_today()));
+            grain.snapshot_sql()
+        }
+        None => grain.sql(&b.span),
+    };
     let key = format!("days|{sql}|{:?}", b.params);
     if let Some(hit) = cached(&key) {
         return Ok(reply((*hit).clone()));

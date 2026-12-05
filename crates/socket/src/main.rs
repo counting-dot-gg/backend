@@ -6,6 +6,7 @@ mod app;
 mod auto;
 mod bingo;
 mod bingo_window;
+mod boards;
 mod clickhouse;
 mod commands;
 mod config;

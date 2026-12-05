@@ -21,7 +21,7 @@ pub struct ThreadScope {
     pub visible_to: Vec<String>,
 }
 
-async fn thread_scopes(pool: &MySqlPool) -> Result<Vec<ThreadScope>> {
+pub(crate) async fn thread_scopes(pool: &MySqlPool) -> Result<Vec<ThreadScope>> {
     let rows = sqlx::query("SELECT id, allowDoublePosts, CAST(visibleTo AS CHAR) AS visibleTo FROM thread")
         .fetch_all(pool)
         .await?;
@@ -40,7 +40,7 @@ async fn thread_scopes(pool: &MySqlPool) -> Result<Vec<ThreadScope>> {
         .collect())
 }
 
-fn sees(t: &ThreadScope, roles: &[&str]) -> bool {
+pub(crate) fn sees(t: &ThreadScope, roles: &[&str]) -> bool {
     roles.is_empty() || t.visible_to.iter().any(|v| roles.contains(&v.as_str()))
 }
 
@@ -67,7 +67,7 @@ pub fn list_key(ids: &[u16]) -> String {
     ids.iter().map(u16::to_string).collect::<Vec<_>>().join(",")
 }
 
-fn eastern_today() -> chrono::NaiveDate {
+pub(crate) fn eastern_today() -> chrono::NaiveDate {
     chrono::Utc::now()
         .with_timezone(&chrono_tz::America::New_York)
         .date_naive()
@@ -172,12 +172,12 @@ pub async fn build(c: &Client, pool: &MySqlPool, all: bool) -> Result<usize> {
     Ok(built)
 }
 
-fn until_next_run() -> Duration {
+pub(crate) fn until_next(hour: u32, minute: u32) -> Duration {
     let zone = chrono_tz::America::New_York;
     let now = chrono::Utc::now().with_timezone(&zone);
     let today_run = now
         .date_naive()
-        .and_hms_opt(NIGHTLY_HOUR, NIGHTLY_MINUTE, 0)
+        .and_hms_opt(hour, minute, 0)
         .and_then(|t| chrono::TimeZone::from_local_datetime(&zone, &t).earliest());
     let next = match today_run {
         Some(t) if t > now => t,
@@ -189,7 +189,7 @@ fn until_next_run() -> Duration {
 
 pub async fn nightly(c: Client, mysql: cgg_core::MysqlConfig) {
     loop {
-        tokio::time::sleep(until_next_run()).await;
+        tokio::time::sleep(until_next(NIGHTLY_HOUR, NIGHTLY_MINUTE)).await;
         let pool = match mysql.pool(1).await {
             Ok(p) => p,
             Err(e) => {

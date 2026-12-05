@@ -20,6 +20,7 @@ mod redis_conn;
 mod routes;
 mod search;
 mod session;
+mod speed_tail;
 mod state;
 mod statsread;
 mod throttle;

@@ -3,6 +3,7 @@ use crate::http::{JsonBody, Reply, reply};
 use crate::routes::thread::{ms_to_us, speed_reply, viewer, visible_threads};
 use crate::search::{self, Params, string_array};
 use crate::session::MaybeUser;
+use crate::speed_tail::{self, AFTER, Source, by_time};
 use crate::state::AppState;
 use crate::statsread::store;
 use axum::Router;
@@ -10,6 +11,7 @@ use axum::extract::State;
 use axum::http::StatusCode;
 use axum::routing::post;
 use serde_json::{Value, json};
+use std::collections::HashMap;
 
 pub(crate) const GET: u8 = 1;
 pub(crate) const SPLIT: u8 = 2;
@@ -23,7 +25,7 @@ pub(crate) const EFFECTIVE_FAKE: &str = "transform(concat(toString(startNumber),
      {mkeys:Array(String)}, {mvals:Array(UInt8)}, fake)";
 
 fn records_sql(kind: u8, range: &str) -> String {
-    let base = format!("threadId = {{thread:UInt16}} AND kind = {kind}{range}");
+    let base = format!("threadId = {{thread:UInt16}} AND kind = {kind}{range}{AFTER}");
     let kept = if kind == SPLIT {
         format!(
             " AND endId IN (SELECT endId FROM (SELECT endId, row_number() OVER (PARTITION BY q, {EFFECTIVE_FAKE} \
@@ -34,7 +36,7 @@ fn records_sql(kind: u8, range: &str) -> String {
         String::new()
     };
     format!(
-        "SELECT startUuid, endUuid, toFloat64(timeUs) / 1000 AS time, startCount, endCount, \
+        "SELECT endId, startUuid, endUuid, toFloat64(timeUs) / 1000 AS time, startCount, endCount, \
          toFloat64(startNumber) AS startNumber, toFloat64(endNumber) AS endNumber, \
          arraySort(qualified) AS qualified, \
          {EFFECTIVE_FAKE} AS isFake FROM speed_record FINAL WHERE {base}{kept} ORDER BY timeUs, endId \
@@ -55,8 +57,39 @@ fn best_sql(kind: u8, range: &str, fake: Option<bool>, solo: bool, selected: boo
         ""
     };
     Some(format!(
-        "SELECT startUuid, endUuid, toFloat64(timeUs) / 1000 AS time, startCount, endCount,          toFloat64(startNumber) AS startNumber, toFloat64(endNumber) AS endNumber,          arraySort(qualified) AS qualified, {EFFECTIVE_FAKE} AS isFake FROM speed_record FINAL          WHERE threadId = {{thread:UInt16}} AND kind = {kind}{range}{fake_cond}{solo_cond}{selected_cond}          AND (length(qualified) = 0 OR arrayExists(q -> NOT has({{banned:Array(String)}}, q), qualified))          ORDER BY timeUs, endId LIMIT 1 FORMAT JSONEachRow"
+        "SELECT endId, startUuid, endUuid, toFloat64(timeUs) / 1000 AS time, startCount, endCount,          toFloat64(startNumber) AS startNumber, toFloat64(endNumber) AS endNumber,          arraySort(qualified) AS qualified, {EFFECTIVE_FAKE} AS isFake FROM speed_record FINAL          WHERE threadId = {{thread:UInt16}} AND kind = {kind}{range}{AFTER}{fake_cond}{solo_cond}{selected_cond}          AND (length(qualified) = 0 OR arrayExists(q -> NOT has({{banned:Array(String)}}, q), qualified))          ORDER BY timeUs, endId LIMIT 1 FORMAT JSONEachRow"
     ))
+}
+
+fn in_time_order(mut rows: Vec<Value>) -> Vec<Value> {
+    rows.sort_by(by_time);
+    rows
+}
+
+fn fastest(rows: Vec<Value>) -> Vec<Value> {
+    rows.into_iter().min_by(by_time).into_iter().collect()
+}
+
+fn kept_splits(rows: Vec<Value>) -> Vec<Value> {
+    let mut seen: HashMap<(String, u64), usize> = HashMap::new();
+    in_time_order(rows)
+        .into_iter()
+        .filter(|r| {
+            let fake = r["isFake"].as_u64().unwrap_or(0);
+            let mut keep = false;
+            for q in r["qualified"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+            {
+                let n = seen.entry((q.to_owned(), fake)).or_default();
+                *n += 1;
+                keep |= *n <= SPLITS_KEPT_PER_COUNTER;
+            }
+            keep
+        })
+        .collect()
 }
 
 fn range_sql(from_us: Option<u64>, to_us: Option<u64>, params: &mut Params) -> String {
@@ -155,28 +188,40 @@ async fn speed(State(state): State<AppState>, MaybeUser(user): MaybeUser, body: 
             string_array(&banned.iter().cloned().collect::<Vec<_>>()),
         ));
         params.push(("param_selected", string_array(&selected)));
-        let text = search::run(&state.http, &ch, sql, &params).await.map_err(|e| {
+        let src = Source {
+            thread: thread.id,
+            kind,
+            sql,
+            params: &params,
+        };
+        let rows = speed_tail::rows(&state.http, &ch, src, fastest).await.map_err(|e| {
             tracing::warn!("best speed record: {e:#}");
             ApiError::bare(StatusCode::SERVICE_UNAVAILABLE)
         })?;
-        let records: Vec<Value> = text
-            .lines()
-            .filter_map(|l| serde_json::from_str::<Value>(l).ok())
-            .map(|r| record_json(&r, kind))
-            .collect();
+        let records: Vec<Value> = rows.iter().map(|r| record_json(r, kind)).collect();
         return Ok(reply(json!({ "records": records })));
     }
-    let text = search::run(&state.http, &ch, records_sql(kind, &range), &params)
-        .await
-        .map_err(|e| {
-            tracing::warn!("speed records: {e:#}");
-            ApiError::bare(StatusCode::SERVICE_UNAVAILABLE)
-        })?;
+    let src = Source {
+        thread: thread.id,
+        kind,
+        sql: records_sql(kind, &range),
+        params: &params,
+    };
+    let keep = |rows| {
+        if kind == SPLIT {
+            kept_splits(rows)
+        } else {
+            in_time_order(rows)
+        }
+    };
+    let rows = speed_tail::rows(&state.http, &ch, src, keep).await.map_err(|e| {
+        tracing::warn!("speed records: {e:#}");
+        ApiError::bare(StatusCode::SERVICE_UNAVAILABLE)
+    })?;
     let banned = crate::routes::stats_query::banned(&state).await?;
-    let records: Vec<Value> = text
-        .lines()
-        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
-        .map(|r| record_json(&r, kind))
+    let records: Vec<Value> = rows
+        .iter()
+        .map(|r| record_json(r, kind))
         .filter(|r| wanted_fake(&body).is_none_or(|fake| (r["isFake"] == json!(true)) == fake))
         .filter(|r| by_anyone_allowed(r, &banned))
         .collect();

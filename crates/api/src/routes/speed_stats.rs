@@ -267,7 +267,7 @@ async fn started_at(state: &AppState, thread: i64, numbers: &[i64]) -> anyhow::R
     let valid = Flag::IsCount.bit() | Flag::Valid.bit();
     let sql = format!(
         "SELECT validCountNumber, intDiv(any(tsUs), 1000) FROM post WHERE threadId = {{t:UInt16}} \
-         AND validCountNumber IN {{n:Array(Int64)}} AND bitAnd(flags, {deleted}) = 0 AND bitAnd(flags, {valid}) = {valid} \
+         AND validCountNumber IN {{n:Array(Int64)}} AND pos IN {{n:Array(Int64)}} AND bitAnd(flags, {deleted}) = 0 AND bitAnd(flags, {valid}) = {valid} \
          GROUP BY validCountNumber FORMAT TSV",
         deleted = Flag::Deleted.bit(),
     );
