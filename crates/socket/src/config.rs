@@ -150,6 +150,7 @@ pub struct ClickhouseConfig {
     pub max_lag_records: u64,
     pub backfill_chunk: usize,
     pub backfill_rate: u64,
+    pub request_timeout: Duration,
 }
 
 impl ClickhouseConfig {
@@ -171,6 +172,7 @@ impl ClickhouseConfig {
             max_lag_records: var("CLICKHOUSE_MAX_LAG").unwrap_or("5000000".into()).parse()?,
             backfill_chunk: var("CLICKHOUSE_BACKFILL_CHUNK").unwrap_or("50000".into()).parse()?,
             backfill_rate: var("CLICKHOUSE_BACKFILL_RATE").unwrap_or("20000".into()).parse()?,
+            request_timeout: Duration::from_secs(var("CLICKHOUSE_TIMEOUT_SECS").unwrap_or("60".into()).parse()?),
         }))
     }
 }

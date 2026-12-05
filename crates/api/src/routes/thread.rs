@@ -471,7 +471,7 @@ async fn thread_stats(State(state): State<AppState>, MaybeUser(user): MaybeUser,
         return Err(bare(StatusCode::NOT_FOUND));
     }
     let mut scoped = summary_for_range(&stats, date.as_deref(), start.as_deref(), end.as_deref());
-    if date.is_some() || start.is_some() || end.is_some() {
+    if date.is_none() && (start.is_some() || end.is_some()) {
         let days: Vec<&Value> = scoped.iter().filter(|(k, _)| is_day(k)).map(|(_, v)| v).collect();
         let summed = sum_day_stats(&days);
         scoped.insert("all".into(), summed);

@@ -73,25 +73,48 @@ fn valid_mask() -> u32 {
     Flag::ValidKnown.bit() | Flag::Valid.bit()
 }
 
-async fn boundaries(c: &Client, thread: &Thread, lookups: &[(String, i64)]) -> Result<HashMap<(String, i64), Post>> {
-    let numbers: Vec<String> = lookups.iter().map(|(_, n)| n.to_string()).collect();
-    if numbers.is_empty() {
-        return Ok(HashMap::new());
+async fn boundaries(
+    c: &Client,
+    thread: &Thread,
+    lookups: &[(String, i64)],
+    loaded: &[&Post],
+) -> Result<HashMap<(String, i64), Post>> {
+    let mut found = HashMap::new();
+    let mut missing = Vec::new();
+    for (_, n) in lookups {
+        match loaded
+            .iter()
+            .rev()
+            .find(|p| p.is_valid_count == Some(true) && p.valid_count_number == Some(*n))
+        {
+            Some(p) => {
+                found.insert((p.thread.clone(), *n), (*p).clone());
+            }
+            None => missing.push(n.to_string()),
+        }
     }
-    let found = posts(
+    if missing.is_empty() {
+        return Ok(found);
+    }
+    let below = loaded.iter().map(|p| p.id).min().unwrap_or(u64::MAX);
+    let older = posts(
         c,
         &format!(
-            "threadId = {} AND bitAnd(flags, {m}) = {m} AND validCountNumber IN ({})",
+            "threadId = {} AND bitAnd(flags, {m}) = {m} AND validCountNumber IN ({}) AND id < {below} \
+             ORDER BY id DESC LIMIT {}",
             thread.id,
-            numbers.join(", "),
+            missing.join(", "),
+            missing.len(),
             m = valid_mask()
         ),
     )
     .await?;
-    Ok(found
-        .into_iter()
-        .filter_map(|p| Some(((p.thread.clone(), p.valid_count_number?), p)))
-        .collect())
+    for p in older {
+        if let Some(n) = p.valid_count_number {
+            found.entry((p.thread.clone(), n)).or_insert(p);
+        }
+    }
+    Ok(found)
 }
 
 async fn last_mistake_before(c: &Client, thread: &Thread, before_id: u64) -> Result<Option<Post>> {
@@ -145,7 +168,8 @@ async fn step(
     let (gets, _, splits) = classify_posts(batch, thread);
     let mut lookups = boundary_lookups_needed(&gets, thread, false);
     lookups.extend(boundary_lookups_needed(&splits, thread, true));
-    let bounds = boundaries(c, thread, &lookups).await?;
+    let loaded: Vec<&Post> = progress.tail.iter().chain(batch).collect();
+    let bounds = boundaries(c, thread, &lookups, &loaded).await?;
     let mistake = progress.last_mistake.as_ref();
     let records = Records {
         gets: if gets.is_empty() {
@@ -252,39 +276,54 @@ async fn store(c: &Client, thread: &Thread, records: &Records) -> Result<usize> 
     Ok(n)
 }
 
-async fn run_from(c: &Client, thread: &Thread, from_id: u64) -> Result<usize> {
-    let mut progress = Progress {
-        tail: Vec::new(),
-        last_mistake: if thread.reset_on_mistakes {
-            last_mistake_before(c, thread, from_id).await?
-        } else {
-            None
+pub struct Cursor {
+    next_id: u64,
+    progress: Progress,
+}
+
+pub type Cursors = HashMap<u16, Cursor>;
+
+async fn start_at(c: &Client, thread: &Thread, from_id: u64) -> Result<Cursor> {
+    Ok(Cursor {
+        next_id: from_id,
+        progress: Progress {
+            tail: Vec::new(),
+            last_mistake: if thread.reset_on_mistakes {
+                last_mistake_before(c, thread, from_id).await?
+            } else {
+                None
+            },
         },
-    };
-    let mut cursor = from_id;
+    })
+}
+
+async fn run(c: &Client, thread: &Thread, mut at: Cursor) -> Result<(usize, Cursor)> {
     let mut stored = 0;
     loop {
         let batch = posts(
             c,
-            &format!("threadId = {} AND id >= {cursor} ORDER BY id LIMIT {BATCH}", thread.id),
+            &format!(
+                "threadId = {} AND id >= {} ORDER BY id LIMIT {BATCH}",
+                thread.id, at.next_id
+            ),
         )
         .await?;
         let Some(last) = batch.last().map(|p| p.id) else {
             break;
         };
-        let (records, gets, splits) = step(c, thread, &batch, &progress).await?;
+        let (records, gets, splits) = step(c, thread, &batch, &at.progress).await?;
         stored += store(c, thread, &records).await?;
         if let Some(m) = batch.iter().rev().find(|p| is_mistake(p)) {
-            progress.last_mistake = Some(m.clone());
+            at.progress.last_mistake = Some(m.clone());
         }
         let full = batch.len() == BATCH;
-        progress.tail = next_tail(std::mem::take(&mut progress.tail), batch, &gets, &splits, thread);
-        cursor = last + 1;
+        at.progress.tail = next_tail(std::mem::take(&mut at.progress.tail), batch, &gets, &splits, thread);
+        at.next_id = last + 1;
         if !full {
             break;
         }
     }
-    Ok(stored)
+    Ok((stored, at))
 }
 
 fn tracked(threads: &[Thread]) -> impl Iterator<Item = &Thread> {
@@ -317,17 +356,52 @@ async fn recent_starts(c: &Client) -> Result<HashMap<u16, u64>> {
     Ok(tsv_rows(&body).map(|cols| (num(&cols, 0), num(&cols, 1))).collect())
 }
 
-pub async fn refresh(c: &Client, threads: &[Thread]) -> Result<()> {
-    let points = resume_points(c).await?;
-    let recent = recent_starts(c).await?;
+async fn latest_id(c: &Client, thread: u16) -> Result<u64> {
+    let body = c
+        .exec(
+            &format!("SELECT id FROM post WHERE threadId = {thread} ORDER BY id DESC LIMIT 1 FORMAT TSV"),
+            &[],
+        )
+        .await?;
+    Ok(tsv_rows(&body).next().map_or(0, |cols| num(&cols, 0)))
+}
+
+struct Starts {
+    points: HashMap<u16, u64>,
+    recent: HashMap<u16, u64>,
+}
+
+async fn resume_from(c: &Client, starts: &mut Option<Starts>, t: u16) -> Result<u64> {
+    if starts.is_none() {
+        *starts = Some(Starts {
+            points: resume_points(c).await?,
+            recent: recent_starts(c).await?,
+        });
+    }
+    let known = starts
+        .as_ref()
+        .and_then(|s| s.points.get(&t).or_else(|| s.recent.get(&t)).copied());
+    match known {
+        Some(from) => Ok(from),
+        None => Ok(latest_id(c, t).await? + 1),
+    }
+}
+
+pub async fn refresh(c: &Client, threads: &[Thread], cursors: &mut Cursors) -> Result<()> {
+    let mut starts = None;
     for thread in tracked(threads) {
         let Ok(t) = u16::try_from(thread.id) else {
             continue;
         };
-        let Some(from) = points.get(&t).or_else(|| recent.get(&t)).copied() else {
-            continue;
+        let at = match cursors.remove(&t) {
+            Some(at) => at,
+            None => {
+                let from = resume_from(c, &mut starts, t).await?;
+                start_at(c, thread, from).await?
+            }
         };
-        run_from(c, thread, from).await?;
+        let (_, at) = run(c, thread, at).await?;
+        cursors.insert(t, at);
     }
     Ok(())
 }
@@ -336,7 +410,7 @@ pub async fn rebuild(c: &Client, threads: &[Thread]) -> Result<()> {
     c.exec(SPEED_RECORD_TABLE, &[]).await?;
     c.exec("TRUNCATE TABLE speed_record", &[]).await?;
     for thread in tracked(threads) {
-        let n = run_from(c, thread, 0).await?;
+        let (n, _) = run(c, thread, start_at(c, thread, 0).await?).await?;
         println!("thread {}: {n} speed records", thread.id);
     }
     Ok(())

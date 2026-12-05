@@ -84,7 +84,8 @@ async fn main() -> Result<()> {
         let Some(ch) = cfg.clickhouse.clone() else {
             anyhow::bail!("clickhouse-rollups needs CLICKHOUSE_URL");
         };
-        return clickhouse::rollup_backfill_command(ch, pool).await;
+        let stages = clickhouse::rollup_stages(std::env::args().skip(2))?;
+        return clickhouse::rollup_backfill_command(ch, pool, &stages).await;
     }
     if std::env::args().nth(1).as_deref() == Some("speed-records") {
         let Some(ch) = cfg.clickhouse.clone() else {

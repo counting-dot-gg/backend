@@ -261,8 +261,8 @@ impl Client {
         req
     }
 
-    async fn send(req: reqwest::RequestBuilder) -> Result<String> {
-        let res = req.timeout(Duration::from_secs(60)).send().await?;
+    async fn send(&self, req: reqwest::RequestBuilder) -> Result<String> {
+        let res = req.timeout(self.cfg.request_timeout).send().await?;
         let status = res.status();
         let body = res.text().await?;
         if !status.is_success() {
@@ -279,12 +279,12 @@ impl Client {
     }
 
     pub(crate) async fn exec(&self, sql: &str, params: &[(&str, &str)]) -> Result<String> {
-        Self::send(self.request(params).body(sql.to_owned())).await
+        self.send(self.request(params).body(sql.to_owned())).await
     }
 
     pub(crate) async fn insert(&self, sql: &str, token: &str, data: String) -> Result<()> {
         let params = [("query", sql), ("insert_deduplication_token", token)];
-        Self::send(self.request(&params).body(data)).await.map(|_| ())
+        self.send(self.request(&params).body(data)).await.map(|_| ())
     }
 }
 
@@ -1236,6 +1236,8 @@ async fn rollups_loop(c: Client, mysql: cgg_core::MysqlConfig) {
     }
     let mut tick = tokio::time::interval(PARTNER_REFRESH_EVERY);
     let mut pool: Option<MySqlPool> = None;
+    let mut speed_cursors = crate::speed_records::Cursors::default();
+    let mut reply_edges = crate::replies::Edges::default();
     loop {
         tick.tick().await;
         let from = yesterday_start_us();
@@ -1255,42 +1257,120 @@ async fn rollups_loop(c: Client, mysql: cgg_core::MysqlConfig) {
         if let Err(e) = refresh_milestones(&c, &milestone_shapes(&threads), from).await {
             tracing::warn!("clickhouse: milestone refresh: {e:#}");
         }
-        if let Err(e) = crate::speed_records::refresh(&c, &threads).await {
+        if let Err(e) = crate::speed_records::refresh(&c, &threads, &mut speed_cursors).await {
             tracing::warn!("clickhouse: speed refresh: {e:#}");
         }
-        if let Err(e) = crate::replies::refresh(&c).await {
+        if let Err(e) = crate::replies::refresh(&c, &mut reply_edges).await {
             tracing::warn!("clickhouse: reply refresh: {e:#}");
         }
     }
 }
 
-pub async fn rollup_backfill_command(cfg: ClickhouseConfig, pool: MySqlPool) -> Result<()> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RollupStage {
+    Counts,
+    Splits,
+    Milestones,
+    Speed,
+    Replies,
+}
+
+impl RollupStage {
+    const ALL: [RollupStage; 5] = [
+        RollupStage::Counts,
+        RollupStage::Splits,
+        RollupStage::Milestones,
+        RollupStage::Speed,
+        RollupStage::Replies,
+    ];
+
+    fn parse(name: &str) -> Result<RollupStage> {
+        Ok(match name {
+            "counts" => RollupStage::Counts,
+            "splits" => RollupStage::Splits,
+            "milestones" => RollupStage::Milestones,
+            "speed" => RollupStage::Speed,
+            "replies" => RollupStage::Replies,
+            _ => bail!("unknown rollup stage {name}: counts, splits, milestones, speed, replies"),
+        })
+    }
+}
+
+pub fn rollup_stages(names: impl Iterator<Item = String>) -> Result<Vec<RollupStage>> {
+    let picked = names.map(|n| RollupStage::parse(&n)).collect::<Result<Vec<_>>>()?;
+    Ok(RollupStage::ALL
+        .into_iter()
+        .filter(|s| picked.is_empty() || picked.contains(s))
+        .collect())
+}
+
+pub async fn rollup_backfill_command(cfg: ClickhouseConfig, pool: MySqlPool, stages: &[RollupStage]) -> Result<()> {
     let c = Client {
         http: reqwest::Client::new(),
         cfg,
     };
     create_rollups(&c).await?;
+    let threads = stats::db::load_all_threads(&pool).await?;
+    for stage in stages {
+        match stage {
+            RollupStage::Counts => backfill_counts(&c).await?,
+            RollupStage::Splits => {
+                for shape in split_shapes(&threads) {
+                    refresh_splits(&c, &[shape], 0).await?;
+                    println!("thread {}: splits of {} rebuilt", shape.thread, shape.size);
+                }
+            }
+            RollupStage::Milestones => {
+                for shape in milestone_shapes(&threads) {
+                    refresh_milestones(&c, &[shape], 0).await?;
+                    println!("thread {}: milestones rebuilt", shape.thread);
+                }
+            }
+            RollupStage::Speed => crate::speed_records::rebuild(&c, &threads).await?,
+            RollupStage::Replies => crate::replies::rebuild(&c).await?,
+        }
+    }
+    println!("rollup backfill done");
+    Ok(())
+}
+
+async fn backfill_counts(c: &Client) -> Result<()> {
     let threads = c
         .exec("SELECT DISTINCT threadId FROM post ORDER BY threadId FORMAT TSV", &[])
         .await?;
     for cols in tsv_rows(&threads).collect::<Vec<_>>() {
         let thread: u16 = num(&cols, 0);
-        refresh_rollups(&c, 0, Some(thread)).await?;
+        refresh_rollups(c, 0, Some(thread)).await?;
         println!("thread {thread}: rollups rebuilt");
     }
-    let threads = stats::db::load_all_threads(&pool).await?;
-    for shape in split_shapes(&threads) {
-        refresh_splits(&c, &[shape], 0).await?;
-        println!("thread {}: splits of {} rebuilt", shape.thread, shape.size);
-    }
-    for shape in milestone_shapes(&threads) {
-        refresh_milestones(&c, &[shape], 0).await?;
-        println!("thread {}: milestones rebuilt", shape.thread);
-    }
-    crate::speed_records::rebuild(&c, &threads).await?;
-    crate::replies::rebuild(&c).await?;
-    println!("rollup backfill done");
     Ok(())
+}
+
+#[cfg(test)]
+mod rollup_stage_tests {
+    use super::*;
+
+    fn names(list: &[&str]) -> impl Iterator<Item = String> {
+        list.iter().map(|s| s.to_string()).collect::<Vec<_>>().into_iter()
+    }
+
+    #[test]
+    fn no_names_runs_every_stage_in_order() {
+        assert_eq!(rollup_stages(names(&[])).unwrap(), RollupStage::ALL.to_vec());
+    }
+
+    #[test]
+    fn named_stages_keep_the_backfill_order() {
+        assert_eq!(
+            rollup_stages(names(&["replies", "milestones"])).unwrap(),
+            vec![RollupStage::Milestones, RollupStage::Replies]
+        );
+    }
+
+    #[test]
+    fn unknown_stage_is_refused() {
+        assert!(rollup_stages(names(&["partners"])).is_err());
+    }
 }
 
 const AUDIT_EVERY: Duration = Duration::from_secs(600);
