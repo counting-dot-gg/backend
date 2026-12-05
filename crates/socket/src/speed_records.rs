@@ -17,6 +17,7 @@ const POST_COLUMNS: &str =
     "id, tsUs, uuidRest, flags, validCountNumber, authorUUID, countContent, rawCountRaw, uuidRaw, tsRaw, thread";
 const BATCH: usize = 200_000;
 const MAX_TAIL: usize = 100_000;
+const LOOKUP_ROWS: u64 = 1_000_000;
 const GET: u8 = 1;
 const SPLIT: u8 = 2;
 
@@ -101,7 +102,7 @@ async fn boundaries(
         c,
         &format!(
             "threadId = {} AND bitAnd(flags, {m}) = {m} AND validCountNumber IN ({}) AND id < {below} \
-             ORDER BY id DESC LIMIT {}",
+             ORDER BY id DESC LIMIT {} SETTINGS max_rows_to_read = {LOOKUP_ROWS}, read_overflow_mode = 'break'",
             thread.id,
             missing.join(", "),
             missing.len(),
