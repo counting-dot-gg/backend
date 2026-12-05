@@ -16,7 +16,7 @@ pub struct Limit {
 }
 
 pub const DEFAULT: Limit = Limit {
-    limit: 60,
+    limit: 120,
     ttl: Duration::from_secs(60),
 };
 

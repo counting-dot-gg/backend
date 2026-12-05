@@ -19,6 +19,7 @@ mod feats;
 mod features;
 mod gateway;
 mod ggbot;
+mod grids;
 mod history;
 mod ids;
 mod lock;

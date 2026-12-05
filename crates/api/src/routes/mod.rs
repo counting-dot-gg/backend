@@ -33,29 +33,32 @@ use tower_http::set_header::SetResponseHeaderLayer;
 
 pub fn throttle_rule(key: &str) -> Rule {
     const GENEROUS: Limit = Limit {
-        limit: 150,
+        limit: 300,
         ttl: Duration::from_secs(60),
     };
     const TEXT_SEARCH: Limit = Limit {
-        limit: 60,
+        limit: 120,
         ttl: Duration::from_secs(60),
     };
     if key.starts_with("POST ") && key.ends_with("/thread/searchPosts") {
         return Rule::Custom(TEXT_SEARCH);
     }
     const STATS_QUERY: Limit = Limit {
-        limit: 40,
+        limit: 80,
         ttl: Duration::from_secs(60),
     };
     if key.starts_with("POST ") && key.ends_with("/stats/query") {
         return Rule::Custom(STATS_QUERY);
     }
     const PERSONAL_STATS: Limit = Limit {
-        limit: 20,
+        limit: 40,
         ttl: Duration::from_secs(60),
     };
     if key.starts_with("POST ") && key.ends_with("/stats/personal") {
         return Rule::Custom(PERSONAL_STATS);
+    }
+    if key.starts_with("POST ") && (key.ends_with("/stats/speed") || key.ends_with("/stats/personal/detail")) {
+        return Rule::Custom(GENEROUS);
     }
     match key.strip_prefix("GET ") {
         Some(p) if p.ends_with("/thread/{name}") || p.ends_with("/thread/recentOnLoadFull/{thread_name}") => {

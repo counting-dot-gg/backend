@@ -677,24 +677,34 @@ pub fn ending_threads(visible: &[VisibleThread], threads: &[i64], double: bool) 
         .collect()
 }
 
+fn add_cells(tiers: &mut [Tier], body: &str, replace: bool) {
+    for row in tsv(body) {
+        let num = |i: usize| row.get(i).and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
+        if let Some(t) = tiers.iter_mut().find(|t| u64::from(t.digits) == num(0))
+            && let Some(cell) = t.cells.get_mut(num(1) as usize)
+        {
+            *cell = if replace { num(2) } else { *cell + num(2) };
+        }
+    }
+}
+
+fn ending_key(endings_in: &[i64]) -> String {
+    let mut ids = endings_in.to_vec();
+    ids.sort_unstable();
+    ids.iter().map(i64::to_string).collect::<Vec<_>>().join(",")
+}
+
 async fn collections(
     http: &reqwest::Client,
     cfg: &PostSearch,
-    b: &Base,
     me: &str,
     endings_in: &[i64],
 ) -> anyhow::Result<Vec<Tier>> {
-    let mut params = b.params.clone();
-    params.push(("param_me", me.to_owned()));
-    params.push(("param_ending_threads", number_array(endings_in)));
-    params.push(("param_tiers", number_array(&ENDING_TIERS.map(i64::from))));
-    let sql = format!(
-        "SELECT d, intDiv(e % toUInt64(pow(10, d)), toUInt64(pow(10, d - 2))) AS cell, uniqExact(e % toUInt64(pow(10, d))) \
-         FROM (SELECT DISTINCT toUInt64(e) AS e FROM count_ending \
-               WHERE {ROLLUP_WHERE} AND authorUUID = {{me:String}} AND threadId IN {{ending_threads:Array(UInt16)}}) \
-         ARRAY JOIN {{tiers:Array(UInt8)}} AS d GROUP BY d, cell ORDER BY d, cell FORMAT TSV"
-    );
-    let body = run(http, cfg, sql, &params).await?;
+    let mut params: Params = vec![
+        ("param_me", me.to_owned()),
+        ("param_ending_threads", number_array(endings_in)),
+        ("param_key", ending_key(endings_in)),
+    ];
     let mut tiers: Vec<Tier> = ENDING_TIERS
         .iter()
         .map(|d| Tier {
@@ -702,14 +712,40 @@ async fn collections(
             cells: vec![0; TIER_CELLS],
         })
         .collect();
-    for row in tsv(&body) {
-        let num = |i: usize| row.get(i).and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
-        if let Some(t) = tiers.iter_mut().find(|t| u64::from(t.digits) == num(0))
-            && let Some(cell) = t.cells.get_mut(num(1) as usize)
-        {
-            *cell = num(2);
-        }
-    }
+    let snapshot = run(
+        http,
+        cfg,
+        "SELECT digits, cell, n, toString(upto) FROM ending_grid FINAL \
+         WHERE authorUUID = {me:String} AND threads = {key:String} FORMAT TSV"
+            .to_owned(),
+        &params,
+    )
+    .await?;
+    let upto = tsv(&snapshot).first().and_then(|r| r.get(3).map(|u| (*u).to_owned()));
+    let Some(upto) = upto else {
+        let full = "SELECT digits, toUInt8(intDiv(v, toUInt32(pow(10, digits - 2)))) AS cell, toUInt32(uniqExact(v)) \
+                    FROM ending_seen WHERE authorUUID = {me:String} AND threadId IN {ending_threads:Array(UInt16)} \
+                    GROUP BY digits, cell FORMAT TSV";
+        add_cells(&mut tiers, &run(http, cfg, full.to_owned(), &params).await?, true);
+        return Ok(tiers);
+    };
+    add_cells(&mut tiers, &snapshot, true);
+    params.push(("param_upto", upto));
+    let valid = Flag::IsCount.bit() | Flag::Valid.bit();
+    let digits = ENDING_TIERS.map(|d| d.to_string()).join(", ");
+    let since = format!(
+        "SELECT DISTINCT d, toUInt32(validCountNumber % toInt64(pow(10, d))) AS v FROM post ARRAY JOIN [{digits}] AS d \
+         WHERE threadId IN {{ending_threads:Array(UInt16)}} AND authorUUID = {{me:String}} \
+         AND bitAnd(flags, {valid}) = {valid} AND bitAnd(flags, {deleted}) = 0 AND validCountNumber >= 0 \
+         AND tsUs >= toUInt64(toUnixTimestamp(toDateTime({{upto:Date}}, 'America/New_York'))) * 1000000",
+        deleted = Flag::Deleted.bit(),
+    );
+    let fresh = format!(
+        "SELECT d, intDiv(v, toUInt32(pow(10, d - 2))), 1 FROM ({since}) WHERE (d, v) NOT IN \
+         (SELECT digits, v FROM ending_seen WHERE authorUUID = {{me:String}} AND threadId IN {{ending_threads:Array(UInt16)}} \
+         AND firstDay < {{upto:Date}} AND (digits, v) IN ({since})) FORMAT TSV"
+    );
+    add_cells(&mut tiers, &run(http, cfg, fresh, &params).await?, false);
     Ok(tiers)
 }
 
@@ -1434,17 +1470,16 @@ async fn zoomed_endings(
     let mut params = b.params.clone();
     params.push(("param_me", me.to_owned()));
     params.push(("param_ending_threads", number_array(endings_in)));
-    params.push(("param_mod", 10u64.pow(z.digits).to_string()));
+    params.push(("param_digits", z.digits.to_string()));
     params.push(("param_rest", 10u64.pow(z.digits - z.known).to_string()));
     params.push(("param_size", z.cell_size().to_string()));
     params.push(("param_cells", 10u64.pow(z.step()).to_string()));
     params.push(("param_prefix", z.prefix.to_string()));
-    let sql = format!(
-        "SELECT intDiv(m, {{size:UInt64}}) % {{cells:UInt64}} AS cell, uniqExact(m) FROM \
-         (SELECT DISTINCT toUInt64(e) % {{mod:UInt64}} AS m FROM count_ending \
-          WHERE {ROLLUP_WHERE} AND authorUUID = {{me:String}} AND threadId IN {{ending_threads:Array(UInt16)}}) \
-         WHERE intDiv(m, {{rest:UInt64}}) = {{prefix:UInt64}} GROUP BY cell FORMAT TSV"
-    );
+    let sql = "SELECT intDiv(m, {size:UInt64}) % {cells:UInt64} AS cell, uniqExact(m) FROM \
+         (SELECT DISTINCT toUInt64(v) AS m FROM ending_seen \
+          WHERE authorUUID = {me:String} AND threadId IN {ending_threads:Array(UInt16)} AND digits = {digits:UInt8}) \
+         WHERE intDiv(m, {rest:UInt64}) = {prefix:UInt64} GROUP BY cell FORMAT TSV"
+        .to_owned();
     let mut cells = vec![0; 10usize.pow(z.step())];
     for row in tsv(&run(http, cfg, sql, &params).await?) {
         let num = |i: usize| row.get(i).and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
@@ -1660,7 +1695,7 @@ async fn detail(State(state): State<AppState>, MaybeUser(user): MaybeUser, body:
             json!({ "hour": moment_json(hour), "minute": moment_json(minute), "second": moment_json(second) })
         }
         "tiers" => {
-            let tiers = collections(http, &cfg, &b, &me, &endings_in).await.map_err(failed)?;
+            let tiers = collections(http, &cfg, &me, &endings_in).await.map_err(failed)?;
             json!({ "endings": tiers_json(&tiers) })
         }
         "endings" => {

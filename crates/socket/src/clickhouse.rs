@@ -53,8 +53,9 @@ const PARTNER_DAY_TABLE: &str = "CREATE TABLE IF NOT EXISTS partner_day (day Dat
 const COUNT_HOUR_TABLE: &str = "CREATE TABLE IF NOT EXISTS count_hour (hour DateTime('America/New_York'),     threadId UInt16, authorId UInt32, authorUUID LowCardinality(String), posts UInt32, counts UInt32, mistakes UInt32,     comments UInt32, v UInt64) ENGINE = ReplacingMergeTree(v) ORDER BY (hour, threadId, authorId)";
 const COUNT_MINUTE_TABLE: &str = "CREATE TABLE IF NOT EXISTS count_minute (minute UInt32, threadId UInt16,      authorUUID LowCardinality(String), counts UInt32, v UInt64) ENGINE = ReplacingMergeTree(v)      ORDER BY (authorUUID, minute, threadId)";
 
-const COUNT_ENDING_TABLE: &str = "CREATE TABLE IF NOT EXISTS count_ending (authorUUID LowCardinality(String),      threadId UInt16, e UInt32 CODEC(Delta, ZSTD(3))) ENGINE = ReplacingMergeTree ORDER BY (authorUUID, threadId, e)";
-pub const ENDING_MOD: i64 = 1_000_000;
+const ENDING_SEEN_TABLE: &str = "CREATE TABLE IF NOT EXISTS ending_seen (authorUUID LowCardinality(String), \
+     threadId UInt16, digits UInt8, v UInt32 CODEC(Delta, ZSTD(3)), firstDay Date CODEC(ZSTD(3)), rev UInt16 CODEC(ZSTD(3))) \
+     ENGINE = ReplacingMergeTree(rev) ORDER BY (authorUUID, threadId, digits, v)";
 
 const SNAP_MILESTONE_TABLE: &str = "CREATE TABLE IF NOT EXISTS snap_milestone (threadId UInt16,      authorUUID LowCardinality(String), month Date, gets UInt32, assists UInt32, palindromes UInt32, repdigits UInt32,      upto DateTime('America/New_York')) ENGINE = MergeTree ORDER BY (threadId, authorUUID, month)";
 
@@ -393,7 +394,7 @@ pub(crate) fn num<T: std::str::FromStr + Default>(cols: &[Option<String>], i: us
         .unwrap_or_default()
 }
 
-fn text(cols: &[Option<String>], i: usize) -> Option<String> {
+pub(crate) fn text(cols: &[Option<String>], i: usize) -> Option<String> {
     cols.get(i).cloned().flatten()
 }
 
@@ -998,6 +999,7 @@ impl Sink {
             self.stats.clone(),
         ));
         tokio::spawn(rollups_loop(client.clone(), self.mysql.clone()));
+        tokio::spawn(crate::grids::nightly(client.clone(), self.mysql.clone()));
         let pool = self.connect().await;
         let mut start = self.start;
         let mut checkpoint = self.checkpoint.clone();
@@ -1194,15 +1196,22 @@ async fn create_rollups(c: &Client) -> Result<()> {
     c.exec(SNAP_MILESTONE_TABLE, &[]).await?;
     c.exec(&snap_milestone_view(), &[]).await?;
     c.exec(crate::replies::POST_REPLY_TABLE, &[]).await?;
-    c.exec(COUNT_ENDING_TABLE, &[]).await?;
+    c.exec(ENDING_SEEN_TABLE, &[]).await?;
+    c.exec(crate::grids::ENDING_GRID_TABLE, &[]).await?;
     c.exec(SPLIT_AUTHOR_TABLE, &[]).await.map(|_| ())
 }
 
 pub fn ending_insert_sql(whole_thread: bool) -> String {
     let only = if whole_thread { " AND threadId = {t:UInt16}" } else { "" };
     let valid = Flag::IsCount.bit() | Flag::Valid.bit();
+    let digits = crate::grids::DIGITS.map(|d| d.to_string()).join(", ");
     format!(
-        "INSERT INTO count_ending (authorUUID, threadId, e)          SELECT authorUUID, threadId, toUInt32(validCountNumber % {ENDING_MOD}) FROM post          WHERE bitAnd(flags, {valid}) = {valid} AND bitAnd(flags, {deleted}) = 0 AND validCountNumber >= 0          AND id > {{lo:UInt64}} AND id <= {{hi:UInt64}}{only}",
+        "INSERT INTO ending_seen (authorUUID, threadId, digits, v, firstDay, rev) \
+         SELECT authorUUID, threadId, d, toUInt32(validCountNumber % toInt64(pow(10, d))), day, 65535 - toUInt16(day) \
+         FROM (SELECT authorUUID, threadId, validCountNumber, \
+         toDate(toDateTime(intDiv(tsUs, 1000000), 'America/New_York')) AS day FROM post \
+         WHERE bitAnd(flags, {valid}) = {valid} AND bitAnd(flags, {deleted}) = 0 AND validCountNumber >= 0 \
+         AND id > {{lo:UInt64}} AND id <= {{hi:UInt64}}{only}) ARRAY JOIN [{digits}] AS d",
         deleted = Flag::Deleted.bit(),
     )
 }
@@ -1341,10 +1350,11 @@ pub enum RollupStage {
     Replies,
     Endings,
     Snapshots,
+    Grids,
 }
 
 impl RollupStage {
-    const ALL: [RollupStage; 7] = [
+    const ALL: [RollupStage; 8] = [
         RollupStage::Counts,
         RollupStage::Splits,
         RollupStage::Milestones,
@@ -1352,6 +1362,7 @@ impl RollupStage {
         RollupStage::Replies,
         RollupStage::Endings,
         RollupStage::Snapshots,
+        RollupStage::Grids,
     ];
 
     fn parse(name: &str) -> Result<RollupStage> {
@@ -1363,7 +1374,10 @@ impl RollupStage {
             "replies" => RollupStage::Replies,
             "endings" => RollupStage::Endings,
             "snapshots" => RollupStage::Snapshots,
-            _ => bail!("unknown rollup stage {name}: counts, splits, milestones, speed, replies, endings, snapshots"),
+            "grids" => RollupStage::Grids,
+            _ => bail!(
+                "unknown rollup stage {name}: counts, splits, milestones, speed, replies, endings, snapshots, grids"
+            ),
         })
     }
 }
@@ -1405,6 +1419,10 @@ pub async fn rollup_backfill_command(cfg: ClickhouseConfig, pool: MySqlPool, sta
                 crate::speed_records::fill_by_counter(&c).await?;
                 c.exec("SYSTEM REFRESH VIEW snap_milestone_mv", &[]).await?;
                 println!("snapshots rebuilt");
+            }
+            RollupStage::Grids => {
+                let n = crate::grids::build(&c, &pool, true).await?;
+                println!("ending grids rebuilt for {n} counters");
             }
         }
     }
