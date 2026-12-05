@@ -5,16 +5,14 @@ use sqlx::mysql::MySqlPool;
 use std::time::Duration;
 
 pub const PERIOD_COUNT_TABLE: &str = "CREATE TABLE IF NOT EXISTS period_count (threads String, grain UInt8, \
-     period Date, authorUUID LowCardinality(String), c UInt64, r UInt32, \
-     PROJECTION by_author (SELECT * ORDER BY authorUUID, threads, grain, period)) \
-     ENGINE = MergeTree ORDER BY (threads, grain, period, authorUUID)";
+     period Date, authorUUID LowCardinality(String), c UInt64, r UInt32) \
+     ENGINE = MergeTree ORDER BY (threads, grain, authorUUID, period)";
 
 pub const BOARD_META_TABLE: &str = "CREATE TABLE IF NOT EXISTS board_meta (threads String, upto Date, \
      banned String, ver UInt64) ENGINE = ReplacingMergeTree(ver) ORDER BY threads";
 
 pub const ROLLING_BEST_TABLE: &str = "CREATE TABLE IF NOT EXISTS rolling_best (threads String, span UInt32, \
-     authorUUID LowCardinality(String), best UInt64, start UInt32, tail UInt64, \
-     PROJECTION by_author (SELECT * ORDER BY authorUUID, threads, span)) \
+     authorUUID LowCardinality(String), best UInt64, start UInt32, tail UInt64) \
      ENGINE = MergeTree ORDER BY (threads, span, authorUUID)";
 
 pub const HOUR_BEST_TABLE: &str = "CREATE TABLE IF NOT EXISTS hour_best (threads String, \
@@ -44,6 +42,19 @@ pub fn board_scopes(threads: &[ThreadScope]) -> Vec<Vec<u16>> {
         push(vec![t.id]);
     }
     out
+}
+
+pub async fn create_tables(c: &Client) {
+    for sql in [
+        PERIOD_COUNT_TABLE,
+        BOARD_META_TABLE,
+        ROLLING_BEST_TABLE,
+        HOUR_BEST_TABLE,
+    ] {
+        if let Err(e) = c.exec(sql, &[]).await {
+            tracing::warn!("period boards: {e:#}");
+        }
+    }
 }
 
 fn scoped(scope: &str, only: &str) -> String {

@@ -1254,12 +1254,9 @@ async fn create_rollups(c: &Client) -> Result<()> {
     c.exec(crate::replies::POST_REPLY_TABLE, &[]).await?;
     c.exec(ENDING_SEEN_TABLE, &[]).await?;
     c.exec(crate::grids::ENDING_GRID_TABLE, &[]).await?;
-    c.exec(crate::boards::PERIOD_COUNT_TABLE, &[]).await?;
-    c.exec(crate::boards::BOARD_META_TABLE, &[]).await?;
-    c.exec(crate::boards::ROLLING_BEST_TABLE, &[]).await?;
-    c.exec(crate::boards::HOUR_BEST_TABLE, &[]).await?;
     c.exec(SPLIT_AUTHOR_TABLE, &[]).await?;
     create_by_author(c).await;
+    crate::boards::create_tables(c).await;
     Ok(())
 }
 
