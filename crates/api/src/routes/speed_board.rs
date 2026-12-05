@@ -1,5 +1,5 @@
 use crate::error::{ApiError, ApiResult};
-use crate::http::{JsonBody, Reply};
+use crate::http::{JsonBody, Reply, reply};
 use crate::routes::thread::{ms_to_us, speed_reply, viewer, visible_threads};
 use crate::search::{self, Params, string_array};
 use crate::session::MaybeUser;
@@ -40,6 +40,23 @@ fn records_sql(kind: u8, range: &str) -> String {
          {EFFECTIVE_FAKE} AS isFake FROM speed_record FINAL WHERE {base}{kept} ORDER BY timeUs, endId \
          FORMAT JSONEachRow"
     )
+}
+
+fn best_sql(kind: u8, range: &str, fake: Option<bool>, solo: bool, selected: bool) -> Option<String> {
+    let fake_cond = match (kind, fake) {
+        (GET, Some(true)) => return None,
+        (SPLIT, Some(f)) => format!(" AND {EFFECTIVE_FAKE} = {}", u8::from(f)),
+        _ => String::new(),
+    };
+    let solo_cond = if solo { " AND length(qualified) = 1" } else { "" };
+    let selected_cond = if selected {
+        " AND hasAny(qualified, {selected:Array(String)})"
+    } else {
+        ""
+    };
+    Some(format!(
+        "SELECT startUuid, endUuid, toFloat64(timeUs) / 1000 AS time, startCount, endCount,          toFloat64(startNumber) AS startNumber, toFloat64(endNumber) AS endNumber,          arraySort(qualified) AS qualified, {EFFECTIVE_FAKE} AS isFake FROM speed_record FINAL          WHERE threadId = {{thread:UInt16}} AND kind = {kind}{range}{fake_cond}{solo_cond}{selected_cond}          AND (length(qualified) = 0 OR arrayExists(q -> NOT has({{banned:Array(String)}}, q), qualified))          ORDER BY timeUs, endId LIMIT 1 FORMAT JSONEachRow"
+    ))
 }
 
 fn range_sql(from_us: Option<u64>, to_us: Option<u64>, params: &mut Params) -> String {
@@ -122,6 +139,33 @@ async fn speed(State(state): State<AppState>, MaybeUser(user): MaybeUser, body: 
         ("param_mvals", search::number_array(&vals)),
     ];
     let range = range_sql(ms_to_us(body.get("from")), ms_to_us(body.get("to")), &mut params);
+    if body.get("best").as_bool() == Some(true) {
+        let selected: Vec<String> = body
+            .get("selectedUserUUIDs")
+            .as_array()
+            .map(|a| a.iter().filter_map(|u| u.as_str().map(str::to_owned)).collect())
+            .unwrap_or_default();
+        let solo = body.get("solo").as_bool() == Some(true);
+        let Some(sql) = best_sql(kind, &range, wanted_fake(&body), solo, !selected.is_empty()) else {
+            return Ok(reply(json!({ "records": [] })));
+        };
+        let banned = crate::routes::stats_query::banned(&state).await?;
+        params.push((
+            "param_banned",
+            string_array(&banned.iter().cloned().collect::<Vec<_>>()),
+        ));
+        params.push(("param_selected", string_array(&selected)));
+        let text = search::run(&state.http, &ch, sql, &params).await.map_err(|e| {
+            tracing::warn!("best speed record: {e:#}");
+            ApiError::bare(StatusCode::SERVICE_UNAVAILABLE)
+        })?;
+        let records: Vec<Value> = text
+            .lines()
+            .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+            .map(|r| record_json(&r, kind))
+            .collect();
+        return Ok(reply(json!({ "records": records })));
+    }
     let text = search::run(&state.http, &ch, records_sql(kind, &range), &params)
         .await
         .map_err(|e| {
