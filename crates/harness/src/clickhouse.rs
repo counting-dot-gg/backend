@@ -41,14 +41,6 @@ impl Clickhouse {
         ))
         .await
     }
-
-    pub async fn count(&self, table: &str) -> Result<u64> {
-        Ok(self
-            .query(&format!("SELECT count() FROM {table}"))
-            .await?
-            .trim()
-            .parse()?)
-    }
 }
 
 pub async fn expected_rows(pool: &MySqlPool) -> Result<String> {

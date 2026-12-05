@@ -13,6 +13,28 @@ pub const SPEED_RECORD_TABLE: &str = "CREATE TABLE IF NOT EXISTS speed_record (t
      startNumber Int64, endNumber Int64, endMs Int64, qualified Array(String), fake UInt8, v UInt64) \
      ENGINE = ReplacingMergeTree(v) ORDER BY (threadId, kind, endId)";
 
+pub const SPEED_BY_COUNTER_TABLE: &str = "CREATE TABLE IF NOT EXISTS speed_by_counter (counter LowCardinality(String),      threadId UInt16, kind UInt8, endId UInt64 CODEC(Delta, ZSTD(3)), endMs Int64 CODEC(Delta, ZSTD(3)),      timeUs Int64 CODEC(ZSTD(3)), startNumber Int64 CODEC(Delta, ZSTD(3)), endNumber Int64 CODEC(Delta, ZSTD(3)),      fake UInt8, v UInt64 CODEC(ZSTD(3))) ENGINE = ReplacingMergeTree(v) ORDER BY (counter, threadId, kind, endId)";
+
+const BY_COUNTER_COLUMNS: &str = "q AS counter, threadId, kind, endId, endMs, timeUs, startNumber, endNumber, fake, v";
+
+pub fn speed_by_counter_view() -> String {
+    format!(
+        "CREATE MATERIALIZED VIEW IF NOT EXISTS speed_by_counter_mv TO speed_by_counter AS          SELECT {BY_COUNTER_COLUMNS} FROM speed_record ARRAY JOIN qualified AS q"
+    )
+}
+
+pub async fn fill_by_counter(c: &Client) -> Result<()> {
+    c.exec("TRUNCATE TABLE speed_by_counter", &[]).await?;
+    c.exec(
+        &format!(
+            "INSERT INTO speed_by_counter SELECT {BY_COUNTER_COLUMNS} FROM speed_record FINAL ARRAY JOIN qualified AS q"
+        ),
+        &[],
+    )
+    .await
+    .map(|_| ())
+}
+
 const POST_COLUMNS: &str =
     "id, tsUs, uuidRest, flags, validCountNumber, authorUUID, countContent, rawCountRaw, uuidRaw, tsRaw, thread";
 const BATCH: usize = 200_000;
@@ -410,6 +432,7 @@ pub async fn refresh(c: &Client, threads: &[Thread], cursors: &mut Cursors) -> R
 pub async fn rebuild(c: &Client, threads: &[Thread]) -> Result<()> {
     c.exec(SPEED_RECORD_TABLE, &[]).await?;
     c.exec("TRUNCATE TABLE speed_record", &[]).await?;
+    c.exec("TRUNCATE TABLE IF EXISTS speed_by_counter", &[]).await?;
     for thread in tracked(threads) {
         let (n, _) = run(c, thread, start_at(c, thread, 0).await?).await?;
         println!("thread {}: {n} speed records", thread.id);

@@ -780,6 +780,14 @@ pub fn live_milestone_table(columns: &[&str], milestones: &[Milestone]) -> Strin
     )
 }
 
+pub fn snapped_milestone_table(columns: &[&str], milestones: &[Milestone]) -> String {
+    let live = live_milestone_table(columns, milestones);
+    let cols = columns.join(", ");
+    format!(
+        "(SELECT toDateTime(month, 'America/New_York') AS hour, threadId, authorUUID, {cols} FROM snap_milestone          UNION ALL SELECT hour, threadId, authorUUID, {cols} FROM {live}          WHERE hour >= (SELECT any(upto) FROM snap_milestone))"
+    )
+}
+
 pub fn uses_rollup(q: &Query) -> bool {
     rollup_measure(q.measure).is_some()
         && q.min.is_none()

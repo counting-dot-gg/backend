@@ -376,6 +376,7 @@ fn locate(histogram: &[(u64, u64)], order: Order, offset: u64, size: u64) -> Opt
 
 pub(crate) async fn run(http: &reqwest::Client, cfg: &PostSearch, sql: String, params: &Params) -> Result<String> {
     let _slot = cfg.slots.acquire().await.context("clickhouse slots closed")?;
+    let head: String = sql.chars().take(90).collect();
     let res = http
         .post(&cfg.url)
         .query(&[("database", cfg.database.as_str())])
@@ -387,6 +388,9 @@ pub(crate) async fn run(http: &reqwest::Client, cfg: &PostSearch, sql: String, p
         .await
         .context("clickhouse unreachable")?;
     let status = res.status();
+    if let Some(summary) = res.headers().get("x-clickhouse-summary").and_then(|v| v.to_str().ok()) {
+        tracing::debug!(target: "clickhouse_query", "{summary} {head}");
+    }
     let body = res.text().await.context("clickhouse body")?;
     if !status.is_success() {
         bail!("clickhouse {status}: {}", body.lines().next().unwrap_or_default());

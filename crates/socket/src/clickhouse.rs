@@ -48,10 +48,6 @@ const POST_TABLE_TAIL: &str = "ENGINE = MergeTree ORDER BY (threadId, id) SETTIN
 
 const REPAIRS_TABLE: &str = "CREATE TABLE IF NOT EXISTS post_gap_repairs (id UInt64,     field LowCardinality(String), old Nullable(String), new Nullable(String)) ENGINE = ReplacingMergeTree     ORDER BY (id, field) SETTINGS non_replicated_deduplication_window = 1000";
 
-const AUTHOR_TABLE: &str = "CREATE TABLE IF NOT EXISTS post_by_author (authorId UInt32, \
-    id UInt64 CODEC(Delta, ZSTD(3)), threadId UInt16 CODEC(ZSTD(3)), valid UInt8) ENGINE = MergeTree \
-    ORDER BY (authorId, id) SETTINGS index_granularity = 1024, non_replicated_deduplication_window = 1000";
-
 const PARTNER_DAY_TABLE: &str = "CREATE TABLE IF NOT EXISTS partner_day (day Date, threadId UInt16,     authorId UInt32, partnerId UInt32, n UInt32, v UInt64) ENGINE = ReplacingMergeTree(v)     ORDER BY (authorId, partnerId, threadId, day)";
 
 const COUNT_HOUR_TABLE: &str = "CREATE TABLE IF NOT EXISTS count_hour (hour DateTime('America/New_York'),     threadId UInt16, authorId UInt32, authorUUID LowCardinality(String), posts UInt32, counts UInt32, mistakes UInt32,     comments UInt32, v UInt64) ENGINE = ReplacingMergeTree(v) ORDER BY (hour, threadId, authorId)";
@@ -59,6 +55,17 @@ const COUNT_MINUTE_TABLE: &str = "CREATE TABLE IF NOT EXISTS count_minute (minut
 
 const COUNT_ENDING_TABLE: &str = "CREATE TABLE IF NOT EXISTS count_ending (authorUUID LowCardinality(String),      threadId UInt16, e UInt32 CODEC(Delta, ZSTD(3))) ENGINE = ReplacingMergeTree ORDER BY (authorUUID, threadId, e)";
 pub const ENDING_MOD: i64 = 1_000_000;
+
+const SNAP_MILESTONE_TABLE: &str = "CREATE TABLE IF NOT EXISTS snap_milestone (threadId UInt16,      authorUUID LowCardinality(String), month Date, gets UInt32, assists UInt32, palindromes UInt32, repdigits UInt32,      upto DateTime('America/New_York')) ENGINE = MergeTree ORDER BY (threadId, authorUUID, month)";
+
+fn snap_milestone_view() -> String {
+    let cols = ["gets", "assists", "palindromes", "repdigits"]
+        .map(|c| format!("toUInt32(sum({c})) AS {c}"))
+        .join(", ");
+    format!(
+        "CREATE MATERIALIZED VIEW IF NOT EXISTS snap_milestone_mv REFRESH EVERY 1 HOUR TO snap_milestone AS          SELECT threadId, authorUUID, toStartOfMonth(hour) AS month, {cols},          toStartOfDay(now('America/New_York')) AS upto FROM milestone_hour FINAL          WHERE hour < toStartOfDay(now('America/New_York')) GROUP BY threadId, authorUUID, month"
+    )
+}
 
 const MILESTONE_HOUR_TABLE: &str = "CREATE TABLE IF NOT EXISTS milestone_hour (hour DateTime('America/New_York'),      threadId UInt16, authorId UInt32, authorUUID LowCardinality(String), gets UInt32, assists UInt32,      palindromes UInt32, repdigits UInt32, seconds UInt32, odds UInt32, evens UInt32, bestSecond UInt32,      bestSecondAt UInt32, bestMinute UInt32, bestMinuteAt UInt32, v UInt64) ENGINE = ReplacingMergeTree(v)      ORDER BY (hour, threadId, authorId)";
 const MILESTONE_HOUR_COLUMNS: [&str; 6] = [
@@ -446,17 +453,7 @@ async fn prepare(c: &Client) -> Result<HashMap<u16, ThreadState>> {
         &[],
     )
     .await?;
-    c.exec(AUTHOR_TABLE, &[]).await?;
     c.exec(REPAIRS_TABLE, &[]).await?;
-    c.exec(
-        &format!(
-            "INSERT INTO post_by_author SELECT authorId, id, threadId, bitAnd(flags, {}) != 0 FROM post \
-             WHERE id > (SELECT max(id) FROM post_by_author)",
-            Flag::Valid.bit()
-        ),
-        &[],
-    )
-    .await?;
     load_threads(c).await
 }
 
@@ -509,7 +506,6 @@ async fn apply_delete(c: &Client, d: &CommentDelete) -> Result<()> {
 struct Encoded {
     threads: HashMap<u16, ThreadState>,
     rows: String,
-    authors: String,
     repairs: String,
     mismatches: Vec<(u64, Vec<&'static str>)>,
     first_id: u64,
@@ -537,13 +533,6 @@ fn encode_batch(threads: &HashMap<u16, ThreadState>, posts: &[Plain]) -> Encoded
         let checked = post_codec::encode_checked(&t.ctx, p);
         tsv::write_row(&checked.row, &mut out.rows);
         out.rows.push('\n');
-        out.authors.push_str(&format!(
-            "{}\t{}\t{}\t{}\n",
-            p.author_id,
-            p.id,
-            p.thread_id,
-            u8::from(p.is_valid())
-        ));
         for r in checked.repairs.iter().filter(|r| !r.is_float_noise()) {
             out.repairs.push_str(&format!("{}\t{}\t", r.id, r.field));
             push_nullable(r.old.as_deref(), &mut out.repairs);
@@ -581,12 +570,6 @@ async fn write_encoded(c: &Client, e: &Encoded, token: &str) -> Result<()> {
         &format!("INSERT INTO post ({}) FORMAT TSV", tsv::ROW_COLUMNS),
         token,
         e.rows.clone(),
-    )
-    .await?;
-    c.insert(
-        "INSERT INTO post_by_author (authorId, id, threadId, valid) FORMAT TSV",
-        token,
-        e.authors.clone(),
     )
     .await
 }
@@ -1206,6 +1189,10 @@ async fn create_rollups(c: &Client) -> Result<()> {
         c.exec(column, &[]).await?;
     }
     c.exec(crate::speed_records::SPEED_RECORD_TABLE, &[]).await?;
+    c.exec(crate::speed_records::SPEED_BY_COUNTER_TABLE, &[]).await?;
+    c.exec(&crate::speed_records::speed_by_counter_view(), &[]).await?;
+    c.exec(SNAP_MILESTONE_TABLE, &[]).await?;
+    c.exec(&snap_milestone_view(), &[]).await?;
     c.exec(crate::replies::POST_REPLY_TABLE, &[]).await?;
     c.exec(COUNT_ENDING_TABLE, &[]).await?;
     c.exec(SPLIT_AUTHOR_TABLE, &[]).await.map(|_| ())
@@ -1353,16 +1340,18 @@ pub enum RollupStage {
     Speed,
     Replies,
     Endings,
+    Snapshots,
 }
 
 impl RollupStage {
-    const ALL: [RollupStage; 6] = [
+    const ALL: [RollupStage; 7] = [
         RollupStage::Counts,
         RollupStage::Splits,
         RollupStage::Milestones,
         RollupStage::Speed,
         RollupStage::Replies,
         RollupStage::Endings,
+        RollupStage::Snapshots,
     ];
 
     fn parse(name: &str) -> Result<RollupStage> {
@@ -1373,7 +1362,8 @@ impl RollupStage {
             "speed" => RollupStage::Speed,
             "replies" => RollupStage::Replies,
             "endings" => RollupStage::Endings,
-            _ => bail!("unknown rollup stage {name}: counts, splits, milestones, speed, replies, endings"),
+            "snapshots" => RollupStage::Snapshots,
+            _ => bail!("unknown rollup stage {name}: counts, splits, milestones, speed, replies, endings, snapshots"),
         })
     }
 }
@@ -1411,6 +1401,11 @@ pub async fn rollup_backfill_command(cfg: ClickhouseConfig, pool: MySqlPool, sta
             RollupStage::Speed => crate::speed_records::rebuild(&c, &threads).await?,
             RollupStage::Replies => crate::replies::rebuild(&c).await?,
             RollupStage::Endings => backfill_endings(&c).await?,
+            RollupStage::Snapshots => {
+                crate::speed_records::fill_by_counter(&c).await?;
+                c.exec("SYSTEM REFRESH VIEW snap_milestone_mv", &[]).await?;
+                println!("snapshots rebuilt");
+            }
         }
     }
     println!("rollup backfill done");
@@ -1791,7 +1786,6 @@ mod tests {
         let second = encode_batch(&first.threads, &replay);
         assert_eq!(first.rows.lines().count(), 3);
         assert_eq!(second.rows.lines().count(), 1);
-        assert_eq!(second.authors.lines().count(), 1);
         assert_eq!(second.threads[&1].last_id, 4);
         assert_eq!(second.threads[&1].ctx.streak, -1);
         assert_eq!(second.threads[&1].ctx.pos, 2);

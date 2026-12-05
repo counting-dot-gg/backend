@@ -276,22 +276,29 @@ async fn edge_counts(
     http: &reqwest::Client,
     cfg: &PostSearch,
     b: &Base,
-    me_id: Option<i64>,
+    me: &str,
     visible: &[VisibleThread],
 ) -> anyhow::Result<[Value; 2]> {
-    let Some(me_id) = me_id else {
-        return Ok([Value::Null, Value::Null]);
-    };
     let mut params = b.params.clone();
-    params.push(("param_me_id", me_id.to_string()));
-    let pick = |order: &str, first: u8| {
+    params.push(("param_me", me.to_owned()));
+    let pick = |order: &str, edge: &str, first: u8| {
+        let hour = format!(
+            "(SELECT toUInt64(toUnixTimestamp({edge}If(hour, counts > 0))) FROM {LIVE_HOURS} \
+             WHERE {ROLLUP_WHERE} AND authorUUID = {{me:String}})"
+        );
         format!(
-            "(SELECT tsUs, uuidRest, bitAnd(flags, {raw}) != 0, uuidRaw, thread, {first} FROM post              WHERE (threadId, id) IN (SELECT threadId, id FROM post_by_author WHERE authorId = {{me_id:UInt32}}              AND valid = 1 AND threadId IN {{threads:Array(UInt16)}} ORDER BY id {order} LIMIT 1) AND {base})",
+            "(SELECT tsUs, uuidRest, bitAnd(flags, {raw}) != 0, uuidRaw, thread, {first} FROM post \
+             WHERE {base} AND authorUUID = {{me:String}} AND tsUs >= {hour} * 1000000 \
+             AND tsUs < ({hour} + 3600) * 1000000 ORDER BY tsUs {order} LIMIT 1)",
             raw = Flag::UuidRaw.bit(),
             base = b.sql,
         )
     };
-    let sql = format!("{} UNION ALL {} FORMAT TSV", pick("ASC", 1), pick("DESC", 0));
+    let sql = format!(
+        "{} UNION ALL {} FORMAT TSV",
+        pick("ASC", "min", 1),
+        pick("DESC", "max", 0)
+    );
     let body = run(http, cfg, sql, &params).await?;
     let mut out = [Value::Null, Value::Null];
     for r in tsv(&body) {
@@ -1252,7 +1259,7 @@ async fn milestone_history(
     let mut params = b.params.clone();
     params.push(("param_me", me.to_owned()));
     params.push(("param_today", today().to_string()));
-    let table = crate::query::live_milestone_table(&MILESTONE_COLUMNS, milestones);
+    let table = crate::query::snapped_milestone_table(&MILESTONE_COLUMNS, milestones);
     let sums = MILESTONE_COLUMNS.map(|c| format!("sum({c})")).join(", ");
     let monthly = format!(
         "SELECT toString(toStartOfMonth(hour)) AS m, {sums} FROM {table}          WHERE {ROLLUP_WHERE} AND authorUUID = {{me:String}} GROUP BY m ORDER BY m FORMAT TSV"
@@ -1309,18 +1316,55 @@ async fn pb_history(
         ("param_mvals", number_array(&marks.1)),
     ];
     let sql = format!(
-        "SELECT kind, endMs, timeUs / 1000, startUuid, endUuid FROM (SELECT kind, endMs, timeUs, startUuid, endUuid,          row_number() OVER w AS rn, min(timeUs) OVER (w ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING) AS before          FROM speed_record FINAL WHERE threadId IN {{threads:Array(UInt16)}} AND kind IN ({GET}, {SPLIT})          AND has(qualified, {{me:String}}) AND (kind = {GET} OR {EFFECTIVE_FAKE} = 0)          WINDOW w AS (PARTITION BY kind ORDER BY endMs, endId)) WHERE rn = 1 OR timeUs < before          ORDER BY kind, endMs FORMAT TSV"
+        "SELECT kind, endMs, timeUs / 1000, threadId, endId FROM (SELECT kind, endMs, timeUs, threadId, endId, \
+         row_number() OVER w AS rn, min(timeUs) OVER (w ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING) AS before \
+         FROM speed_by_counter FINAL WHERE counter = {{me:String}} AND threadId IN {{threads:Array(UInt16)}} \
+         AND kind IN ({GET}, {SPLIT}) AND (kind = {GET} OR {EFFECTIVE_FAKE} = 0) \
+         WINDOW w AS (PARTITION BY kind ORDER BY endMs, endId)) WHERE rn = 1 OR timeUs < before \
+         ORDER BY kind, endMs FORMAT TSV"
     );
-    Ok(tsv(&run(http, cfg, sql, &params).await?)
+    let pbs: Vec<(u8, i64, f64, u64, u64)> = tsv(&run(http, cfg, sql, &params).await?)
         .into_iter()
         .filter_map(|r| {
             Some((
                 r.first()?.parse().ok()?,
                 r.get(1)?.parse().ok()?,
                 r.get(2)?.parse().ok()?,
-                r.get(3)?.to_string(),
-                r.get(4)?.to_string(),
+                r.get(3)?.parse().ok()?,
+                r.get(4)?.parse().ok()?,
             ))
+        })
+        .collect();
+    if pbs.is_empty() {
+        return Ok(Vec::new());
+    }
+    let keys = pbs
+        .iter()
+        .map(|(kind, _, _, thread, end)| format!("({thread}, {kind}, {end})"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let uuids_sql = format!(
+        "SELECT threadId, kind, endId, startUuid, endUuid FROM speed_record FINAL \
+         WHERE threadId IN {{threads:Array(UInt16)}} AND (threadId, kind, endId) IN ({keys}) FORMAT TSV"
+    );
+    let uuids: HashMap<(u64, u8, u64), (String, String)> = tsv(&run(http, cfg, uuids_sql, &params).await?)
+        .into_iter()
+        .filter_map(|r| {
+            Some((
+                (
+                    r.first()?.parse().ok()?,
+                    r.get(1)?.parse().ok()?,
+                    r.get(2)?.parse().ok()?,
+                ),
+                (r.get(3)?.to_string(), r.get(4)?.to_string()),
+            ))
+        })
+        .collect();
+    Ok(pbs
+        .into_iter()
+        .filter_map(|(kind, end_ms, time, thread, end)| {
+            let (start_uuid, end_uuid) = uuids.get(&(thread, kind, end))?.clone();
+            Some((kind, end_ms, time, start_uuid, end_uuid))
         })
         .collect())
 }
@@ -1608,8 +1652,7 @@ async fn detail(State(state): State<AppState>, MaybeUser(user): MaybeUser, body:
             json!({ "rows": rows.iter().map(|(m, p, t)| json!([m, p, t])).collect::<Vec<_>>() })
         }
         "edges" => {
-            let me_id = ids_for(&state, std::slice::from_ref(&me)).await?.first().copied();
-            let [first, last] = edge_counts(http, &cfg, &b, me_id, &visible).await.map_err(failed)?;
+            let [first, last] = edge_counts(http, &cfg, &b, &me, &visible).await.map_err(failed)?;
             json!({ "first": first, "last": last })
         }
         "moments" => {

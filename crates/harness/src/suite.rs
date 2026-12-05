@@ -779,9 +779,7 @@ async fn clickhouse_disagreement(ctx: &Ctx, ch: &Clickhouse, posts: i64) -> Resu
     if let Some(diff) = first_difference(&expected_rows(&ctx.pool).await?, &ch.stored_rows().await?) {
         return Ok(Some(diff));
     }
-    let posts = ch.count("post").await?;
-    let authored = ch.count("post_by_author").await?;
-    Ok((posts != authored).then(|| format!("{posts} posts but {authored} author rows")))
+    Ok(None)
 }
 
 async fn clickhouse_agrees(ctx: &Ctx, ch: &Clickhouse, posts: i64, when: &str) -> Result<()> {
@@ -829,7 +827,6 @@ async fn clickhouse_matches_mysql(ctx: &mut Ctx) -> Result<()> {
 
     ctx.socket.stop().await?;
     ch.query("TRUNCATE TABLE post").await?;
-    ch.query("TRUNCATE TABLE post_by_author").await?;
     let _ = std::fs::remove_file(ctx.socket.wal_dir().join("clickhouse.cursor"));
     ctx.socket.start_again().await?;
     let mut a = ctx.watching(0, "h_clickhouse").await?;
