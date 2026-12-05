@@ -481,12 +481,19 @@ fn number_conditions(q: &Query, conds: &mut Vec<String>, params: &mut Params) {
     }
     let valid_count = Flag::IsCount.bit() | Flag::Valid.bit();
     conds.push(format!("bitAnd(flags, {valid_count}) = {valid_count}"));
+    let on_post = post_source(q) == "post";
     if let Some(min) = q.min {
         conds.push("validCountNumber >= {min:Int64}".into());
+        if on_post {
+            conds.push("pos >= {min:Int64}".into());
+        }
         params.push(("param_min", min.to_string()));
     }
     if let Some(max) = q.max {
         conds.push("validCountNumber <= {max:Int64}".into());
+        if on_post {
+            conds.push("pos <= {max:Int64}".into());
+        }
         params.push(("param_max", max.to_string()));
     }
     match &q.pattern {

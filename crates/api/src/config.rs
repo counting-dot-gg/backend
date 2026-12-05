@@ -35,14 +35,17 @@ pub struct PostSearch {
     pub database: String,
     pub user: String,
     pub password: String,
+    pub slots: std::sync::Arc<tokio::sync::Semaphore>,
 }
 
-fn clickhouse_login(user: &str, password: &str) -> Option<PostSearch> {
+fn clickhouse_login(user: &str, password: &str, slots: &str, default_slots: usize) -> Option<PostSearch> {
+    let slots = var(slots).and_then(|v| v.parse().ok()).unwrap_or(default_slots).max(1);
     Some(PostSearch {
         url: var("CLICKHOUSE_URL")?,
         database: var("CLICKHOUSE_DATABASE").unwrap_or("cgg".into()),
         user: var(user)?,
         password: var(password)?,
+        slots: std::sync::Arc::new(tokio::sync::Semaphore::new(slots)),
     })
 }
 
@@ -99,8 +102,18 @@ impl Config {
             stats_http_url: var("STATS_HTTP_URL"),
             stats_api_key: var("STATS_API_KEY"),
             do_token_secret: var("DO_TOKEN_SECRET"),
-            post_search: clickhouse_login("CLICKHOUSE_API_USER", "CLICKHOUSE_API_PASSWORD"),
-            stats_query: clickhouse_login("CLICKHOUSE_QUERY_USER", "CLICKHOUSE_QUERY_PASSWORD"),
+            post_search: clickhouse_login(
+                "CLICKHOUSE_API_USER",
+                "CLICKHOUSE_API_PASSWORD",
+                "CLICKHOUSE_API_SLOTS",
+                3,
+            ),
+            stats_query: clickhouse_login(
+                "CLICKHOUSE_QUERY_USER",
+                "CLICKHOUSE_QUERY_PASSWORD",
+                "CLICKHOUSE_QUERY_SLOTS",
+                7,
+            ),
             discord: DiscordOauth {
                 client_id: or_empty("DISCORD_CLIENT_ID"),
                 client_secret: or_empty("DISCORD_CLIENT_SECRET"),

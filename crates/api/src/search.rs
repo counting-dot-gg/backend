@@ -275,10 +275,12 @@ fn target_conditions(target: &Target, conds: &mut Vec<&'static str>, params: &mu
             valid_count(conds, params);
             if let Some(min) = min {
                 conds.push("validCountNumber >= {min:Int64}");
+                conds.push("pos >= {min:Int64}");
                 params.push(("param_min", min.to_string()));
             }
             if let Some(max) = max {
                 conds.push("validCountNumber <= {max:Int64}");
+                conds.push("pos <= {max:Int64}");
                 params.push(("param_max", max.to_string()));
             }
         }
@@ -373,6 +375,7 @@ fn locate(histogram: &[(u64, u64)], order: Order, offset: u64, size: u64) -> Opt
 }
 
 pub(crate) async fn run(http: &reqwest::Client, cfg: &PostSearch, sql: String, params: &Params) -> Result<String> {
+    let _slot = cfg.slots.acquire().await.context("clickhouse slots closed")?;
     let res = http
         .post(&cfg.url)
         .query(&[("database", cfg.database.as_str())])
@@ -462,7 +465,8 @@ pub async fn find(
             total: None,
         });
     }
-    let (ids, total) = tokio::try_join!(page_ids(http, cfg, f, page, None), count(http, cfg, f))?;
+    let ids = page_ids(http, cfg, f, page, None).await?;
+    let total = count(http, cfg, f).await?;
     Ok(Found {
         ids,
         total: Some(total),

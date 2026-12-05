@@ -276,14 +276,17 @@ async fn edge_counts(
     http: &reqwest::Client,
     cfg: &PostSearch,
     b: &Base,
-    me: &str,
+    me_id: Option<i64>,
     visible: &[VisibleThread],
 ) -> anyhow::Result<[Value; 2]> {
+    let Some(me_id) = me_id else {
+        return Ok([Value::Null, Value::Null]);
+    };
     let mut params = b.params.clone();
-    params.push(("param_me", me.to_owned()));
+    params.push(("param_me_id", me_id.to_string()));
     let pick = |order: &str, first: u8| {
         format!(
-            "(SELECT tsUs, uuidRest, bitAnd(flags, {raw}) != 0, uuidRaw, thread, {first} FROM post              WHERE {base} AND authorUUID = {{me:String}} ORDER BY tsUs {order} LIMIT 1)",
+            "(SELECT tsUs, uuidRest, bitAnd(flags, {raw}) != 0, uuidRaw, thread, {first} FROM post              WHERE (threadId, id) IN (SELECT threadId, id FROM post_by_author WHERE authorId = {{me_id:UInt32}}              AND valid = 1 AND threadId IN {{threads:Array(UInt16)}} ORDER BY id {order} LIMIT 1) AND {base})",
             raw = Flag::UuidRaw.bit(),
             base = b.sql,
         )
@@ -1256,10 +1259,14 @@ async fn milestone_history(
     );
     let totals = MILESTONE_COLUMNS.map(|c| format!("sum({c}) AS {c}")).join(", ");
     let ranks = MILESTONE_COLUMNS
-        .map(|c| format!("1 + countIf({c} > (SELECT {c} FROM t WHERE u = {{me:String}}))"))
+        .map(|c| format!("1 + countIf({c} > m_{c})"))
+        .join(", ");
+    let mine = MILESTONE_COLUMNS
+        .map(|c| format!("{c}, maxIf({c}, u = {{me:String}}) OVER () AS m_{c}"))
         .join(", ");
     let ranked = format!(
-        "WITH t AS (SELECT authorUUID AS u, {totals} FROM {table} WHERE {ROLLUP_WHERE} GROUP BY u)          SELECT {ranks} FROM t FORMAT TSV"
+        "SELECT {ranks} FROM (SELECT {mine} FROM \
+         (SELECT authorUUID AS u, {totals} FROM {table} WHERE {ROLLUP_WHERE} GROUP BY u)) FORMAT TSV"
     );
     let todays = format!(
         "SELECT {sums} FROM {table} WHERE {ROLLUP_WHERE} AND authorUUID = {{me:String}} \n         AND toDate(hour) = {{today:Date}} FORMAT TSV"
@@ -1601,7 +1608,8 @@ async fn detail(State(state): State<AppState>, MaybeUser(user): MaybeUser, body:
             json!({ "rows": rows.iter().map(|(m, p, t)| json!([m, p, t])).collect::<Vec<_>>() })
         }
         "edges" => {
-            let [first, last] = edge_counts(http, &cfg, &b, &me, &visible).await.map_err(failed)?;
+            let me_id = ids_for(&state, std::slice::from_ref(&me)).await?.first().copied();
+            let [first, last] = edge_counts(http, &cfg, &b, me_id, &visible).await.map_err(failed)?;
             json!({ "first": first, "last": last })
         }
         "moments" => {
