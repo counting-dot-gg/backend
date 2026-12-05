@@ -1,7 +1,8 @@
 use crate::config::PostSearch;
 use anyhow::{Context, Result, bail};
 use post_codec::Flag;
-use std::time::Duration;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 pub const MAX_NEEDLE_CHARS: usize = 200;
 pub const MAX_RAW_COUNT_CHARS: usize = 100;
@@ -10,6 +11,11 @@ pub const PAGE_SIZES: [u32; 3] = [25, 50, 100];
 const SHALLOW_OFFSET: u64 = 10_000;
 const BUCKET_IDS: u64 = 100_000;
 const TIMEOUT: Duration = Duration::from_secs(6);
+const POST: &str = "post";
+const COMMENTS: &str = "post_comment";
+const COPY_CHECK_EVERY: Duration = Duration::from_secs(60);
+
+static COMMENTS_READY: Mutex<Option<(Instant, bool)>> = Mutex::new(None);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Match {
@@ -323,20 +329,40 @@ fn where_clause(f: &Filters, window: Option<IdWindow>) -> (String, Params) {
     (conds.join(" AND "), params)
 }
 
-fn ids_sql(where_sql: &str, order: Order, size: u32, offset: u64) -> String {
+async fn comments_ready(http: &reqwest::Client, cfg: &PostSearch) -> bool {
+    if let Some((at, ready)) = *COMMENTS_READY.lock().unwrap()
+        && at.elapsed() < COPY_CHECK_EVERY
+    {
+        return ready;
+    }
+    let ready = run(http, cfg, format!("EXISTS TABLE {COMMENTS} FORMAT TSV"), &Vec::new())
+        .await
+        .is_ok_and(|b| b.trim() == "1");
+    *COMMENTS_READY.lock().unwrap() = Some((Instant::now(), ready));
+    ready
+}
+
+async fn source(http: &reqwest::Client, cfg: &PostSearch, target: &Target) -> &'static str {
+    match target {
+        Target::Comment { .. } if comments_ready(http, cfg).await => COMMENTS,
+        _ => POST,
+    }
+}
+
+fn ids_sql(table: &str, where_sql: &str, order: Order, size: u32, offset: u64) -> String {
     format!(
-        "SELECT id FROM post WHERE {where_sql} ORDER BY id {} LIMIT {size} OFFSET {offset} FORMAT TSV",
+        "SELECT id FROM {table} WHERE {where_sql} ORDER BY id {} LIMIT {size} OFFSET {offset} FORMAT TSV",
         order.sql()
     )
 }
 
-fn count_sql(where_sql: &str) -> String {
-    format!("SELECT count() FROM post WHERE {where_sql} FORMAT TSV")
+fn count_sql(table: &str, where_sql: &str) -> String {
+    format!("SELECT count() FROM {table} WHERE {where_sql} FORMAT TSV")
 }
 
-fn histogram_sql(where_sql: &str) -> String {
+fn histogram_sql(table: &str, where_sql: &str) -> String {
     format!(
-        "SELECT intDiv(id, {BUCKET_IDS}) AS bucket, count() FROM post WHERE {where_sql} GROUP BY bucket ORDER BY bucket FORMAT TSV"
+        "SELECT intDiv(id, {BUCKET_IDS}) AS bucket, count() FROM {table} WHERE {where_sql} GROUP BY bucket ORDER BY bucket FORMAT TSV"
     )
 }
 
@@ -422,26 +448,35 @@ fn parse_histogram(body: &str) -> Result<Vec<(u64, u64)>> {
 async fn page_ids(
     http: &reqwest::Client,
     cfg: &PostSearch,
+    table: &str,
     f: &Filters,
     page: Page,
     window: Option<IdWindow>,
 ) -> Result<Vec<u64>> {
     let (where_sql, params) = where_clause(f, window);
     let offset = window.map_or(page.offset, |w| w.offset);
-    parse_ids(&run(http, cfg, ids_sql(&where_sql, page.order, page.size, offset), &params).await?)
+    parse_ids(
+        &run(
+            http,
+            cfg,
+            ids_sql(table, &where_sql, page.order, page.size, offset),
+            &params,
+        )
+        .await?,
+    )
 }
 
-async fn count(http: &reqwest::Client, cfg: &PostSearch, f: &Filters) -> Result<u64> {
+async fn count(http: &reqwest::Client, cfg: &PostSearch, table: &str, f: &Filters) -> Result<u64> {
     let (where_sql, params) = where_clause(f, None);
-    let body = run(http, cfg, count_sql(&where_sql), &params).await?;
+    let body = run(http, cfg, count_sql(table, &where_sql), &params).await?;
     body.trim()
         .parse()
         .with_context(|| format!("clickhouse count {body:?}"))
 }
 
-async fn histogram(http: &reqwest::Client, cfg: &PostSearch, f: &Filters) -> Result<Vec<(u64, u64)>> {
+async fn histogram(http: &reqwest::Client, cfg: &PostSearch, table: &str, f: &Filters) -> Result<Vec<(u64, u64)>> {
     let (where_sql, params) = where_clause(f, None);
-    parse_histogram(&run(http, cfg, histogram_sql(&where_sql), &params).await?)
+    parse_histogram(&run(http, cfg, histogram_sql(table, &where_sql), &params).await?)
 }
 
 pub async fn find(
@@ -451,11 +486,12 @@ pub async fn find(
     page: Page,
     with_total: bool,
 ) -> Result<Found> {
+    let table = source(http, cfg, &f.target).await;
     if page.offset >= SHALLOW_OFFSET {
-        let buckets = histogram(http, cfg, f).await?;
+        let buckets = histogram(http, cfg, table, f).await?;
         let total = buckets.iter().map(|(_, n)| n).sum();
         let ids = match locate(&buckets, page.order, page.offset, u64::from(page.size)) {
-            Some(window) => page_ids(http, cfg, f, page, Some(window)).await?,
+            Some(window) => page_ids(http, cfg, table, f, page, Some(window)).await?,
             None => Vec::new(),
         };
         return Ok(Found {
@@ -465,12 +501,12 @@ pub async fn find(
     }
     if !with_total {
         return Ok(Found {
-            ids: page_ids(http, cfg, f, page, None).await?,
+            ids: page_ids(http, cfg, table, f, page, None).await?,
             total: None,
         });
     }
-    let ids = page_ids(http, cfg, f, page, None).await?;
-    let total = count(http, cfg, f).await?;
+    let ids = page_ids(http, cfg, table, f, page, None).await?;
+    let total = count(http, cfg, table, f).await?;
     Ok(Found {
         ids,
         total: Some(total),
@@ -550,9 +586,9 @@ mod tests {
             let (sql, _) = clause(t.clone());
             let full = format!(
                 "{}{}{}",
-                ids_sql(&sql, Order::Newest, 25, 0),
-                count_sql(&sql),
-                histogram_sql(&sql)
+                ids_sql(POST, &sql, Order::Newest, 25, 0),
+                count_sql(POST, &sql),
+                histogram_sql(POST, &sql)
             );
             assert!(!full.contains("DROP"), "{t:?}");
         }
@@ -732,7 +768,7 @@ mod tests {
 
     #[test]
     fn order_and_offset_shape_the_id_query() {
-        assert!(ids_sql("1", Order::Oldest, 50, 100).ends_with("ORDER BY id ASC LIMIT 50 OFFSET 100 FORMAT TSV"));
+        assert!(ids_sql(POST, "1", Order::Oldest, 50, 100).ends_with("ORDER BY id ASC LIMIT 50 OFFSET 100 FORMAT TSV"));
     }
 
     #[test]

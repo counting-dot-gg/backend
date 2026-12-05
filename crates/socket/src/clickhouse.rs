@@ -455,7 +455,47 @@ async fn prepare(c: &Client) -> Result<HashMap<u16, ThreadState>> {
     )
     .await?;
     c.exec(REPAIRS_TABLE, &[]).await?;
-    load_threads(c).await
+    let threads = load_threads(c).await?;
+    prepare_comment_copy(c, threads.is_empty()).await;
+    Ok(threads)
+}
+
+const COMMENT_COPY: &str = "post_comment";
+
+async fn prepare_comment_copy(c: &Client, post_empty: bool) {
+    if let Err(e) = comment_copy(c, post_empty).await {
+        tracing::warn!("clickhouse: {COMMENT_COPY}: {e:#}");
+        let _ = c.exec(&format!("DROP TABLE IF EXISTS {COMMENT_COPY}_build"), &[]).await;
+    }
+}
+
+async fn comment_copy(c: &Client, post_empty: bool) -> Result<()> {
+    let has = Flag::HasComment.bit();
+    if !table_exists(c, COMMENT_COPY).await? {
+        let build = format!("{COMMENT_COPY}_build");
+        c.exec(&format!("DROP TABLE IF EXISTS {build}"), &[]).await?;
+        c.exec(&format!("CREATE TABLE {build} AS post"), &[]).await?;
+        c.exec(
+            &format!(
+                "INSERT INTO {build} SELECT * FROM post PREWHERE bitAnd(flags, {has}) != 0 \
+                 SETTINGS min_insert_block_size_rows = 65536, min_insert_block_size_bytes = 33554432, max_block_size = 8192"
+            ),
+            &[],
+        )
+        .await?;
+        c.exec(&format!("RENAME TABLE {build} TO {COMMENT_COPY}"), &[]).await?;
+    } else if post_empty {
+        c.exec(&format!("TRUNCATE TABLE {COMMENT_COPY}"), &[]).await?;
+    }
+    c.exec(
+        &format!(
+            "CREATE MATERIALIZED VIEW IF NOT EXISTS {COMMENT_COPY}_mv TO {COMMENT_COPY} AS \
+             SELECT * FROM post WHERE bitAnd(flags, {has}) != 0"
+        ),
+        &[],
+    )
+    .await
+    .map(|_| ())
 }
 
 async fn resolve_id(c: &Client, uuid: &str) -> Result<Option<u64>> {
@@ -493,14 +533,21 @@ async fn apply_delete(c: &Client, d: &CommentDelete) -> Result<()> {
         Flag::CountContentPresent.bit()
     );
     let cleared = Flag::HasComment.bit() | Flag::CommentPresent.bit() | Flag::RawTextRaw.bit();
-    let sql = format!(
-        "UPDATE post SET comment = '', rawTextRaw = if({derived} = {{text:String}}, '', {{text:String}}), \
+    let update = |table: &str| {
+        format!(
+            "UPDATE {table} SET comment = '', rawTextRaw = if({derived} = {{text:String}}, '', {{text:String}}), \
          flags = bitOr(bitAnd(flags, bitNot(toUInt32({cleared}))), toUInt32({} + if({derived} = {{text:String}}, 0, {}))) \
          WHERE id = {id}",
-        Flag::CommentDeleted.bit(),
-        Flag::RawTextRaw.bit()
-    );
-    c.exec(&sql, &[("param_text", d.raw_text.as_str())]).await.map(|_| ())
+            Flag::CommentDeleted.bit(),
+            Flag::RawTextRaw.bit()
+        )
+    };
+    let params = [("param_text", d.raw_text.as_str())];
+    c.exec(&update("post"), &params).await?;
+    if table_exists(c, COMMENT_COPY).await? {
+        c.exec(&update(COMMENT_COPY), &params).await?;
+    }
+    Ok(())
 }
 
 #[derive(Default)]

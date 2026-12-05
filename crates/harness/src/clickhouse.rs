@@ -34,6 +34,23 @@ impl Clickhouse {
         Ok(body)
     }
 
+    pub async fn comment_copy_difference(&self) -> Result<Option<String>> {
+        let comments = format!("bitAnd(flags, {}) != 0", post_codec::Flag::HasComment.bit());
+        let copy = self
+            .query(&format!(
+                "SELECT {} FROM post_comment WHERE {comments} ORDER BY threadId, id FORMAT TSV",
+                tsv::ROW_COLUMNS
+            ))
+            .await?;
+        let source = self
+            .query(&format!(
+                "SELECT {} FROM post WHERE {comments} ORDER BY threadId, id FORMAT TSV",
+                tsv::ROW_COLUMNS
+            ))
+            .await?;
+        Ok(first_difference(&source, &copy).map(|d| format!("post_comment: {d}")))
+    }
+
     pub async fn stored_rows(&self) -> Result<String> {
         self.query(&format!(
             "SELECT {} FROM post ORDER BY threadId, id FORMAT TSV",

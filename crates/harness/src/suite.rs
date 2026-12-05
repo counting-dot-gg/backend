@@ -788,7 +788,7 @@ async fn clickhouse_disagreement(ctx: &Ctx, ch: &Clickhouse, posts: i64) -> Resu
     if let Some(diff) = first_difference(&expected_rows(&ctx.pool).await?, &ch.stored_rows().await?) {
         return Ok(Some(diff));
     }
-    Ok(None)
+    ch.comment_copy_difference().await
 }
 
 async fn clickhouse_agrees(ctx: &Ctx, ch: &Clickhouse, posts: i64, when: &str) -> Result<()> {
