@@ -38,7 +38,7 @@ pub fn lands_on_get(number: &str, ahead: i64, get_size: i64, offset: i64) -> Str
     if get_size <= 0 {
         "0".into()
     } else if offset == 0 {
-        format!("{n} % {get_size} = 0")
+        format!("{n} > 0 AND {n} % {get_size} = 0")
     } else {
         format!("{n} > {offset} AND ({n} - {offset}) % {get_size} = 0")
     }
@@ -85,7 +85,7 @@ pub fn lands(number: i64, ahead: i64, get_size: i64, offset: i64) -> bool {
     if get_size <= 0 {
         false
     } else if offset == 0 {
-        n % get_size == 0
+        n > 0 && n % get_size == 0
     } else {
         n > offset && (n - offset) % get_size == 0
     }
@@ -164,7 +164,7 @@ mod tests {
 
     #[test]
     fn gets_use_a_constant_modulo_shifted_by_the_offset() {
-        assert_eq!(lands_on_get("n", 0, 1000, 0), "(n + 0) % 1000 = 0");
+        assert_eq!(lands_on_get("n", 0, 1000, 0), "(n + 0) > 0 AND (n + 0) % 1000 = 0");
         assert_eq!(
             lands_on_get("n", 1, 100, 50),
             "(n + 1) > 50 AND ((n + 1) - 50) % 100 = 0"
