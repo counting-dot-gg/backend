@@ -184,6 +184,17 @@ async fn last_mistake(app: &App, t: &ThreadMeta) -> anyhow::Result<Option<Post>>
     Ok(row.as_ref().map(post_from_row))
 }
 
+async fn first_valid_after(app: &App, t: &ThreadMeta, mistake: &Post) -> anyhow::Result<Option<i64>> {
+    let n: Option<Option<i64>> = sqlx::query_scalar(
+        "SELECT validCountNumber FROM post WHERE threadId = ? AND isValidCount = 1          AND id > (SELECT id FROM post WHERE uuid = ? LIMIT 1) ORDER BY id LIMIT 1",
+    )
+    .bind(t.id)
+    .bind(&mistake.uuid)
+    .fetch_optional(&app.pool)
+    .await?;
+    Ok(n.flatten())
+}
+
 async fn by_numbers(app: &App, t: &ThreadMeta, numbers: &[i64]) -> anyhow::Result<HashMap<i64, Post>> {
     let mut out = HashMap::new();
     if numbers.is_empty() {
@@ -259,6 +270,14 @@ async fn add_counters(app: &App, t: &ThreadMeta, split: &mut Value) {
 struct Span {
     first: f64,
     start: Option<Post>,
+    first_valid: Option<i64>,
+}
+
+impl Span {
+    fn start_vcn(&self) -> Option<i64> {
+        self.first_valid
+            .or_else(|| self.start.as_ref().and_then(|p| p.valid_count_number))
+    }
 }
 
 fn get_outcome(thread: &ThreadMeta, post: &Post, span: Span, middle: Vec<Post>, suffix: &str) -> Outcome {
@@ -270,7 +289,7 @@ fn get_outcome(thread: &ThreadMeta, post: &Post, span: Span, middle: Vec<Post>, 
     }
     splits.push(js_round(ts(post) - stamps[stamps.len() - 1]));
     splits.push(js_round(ts(post) - stamps[0]));
-    let start_vcn = span.start.as_ref().and_then(|p| p.valid_count_number);
+    let start_vcn = span.start_vcn();
     let previous = middle.last().or(span.start.as_ref()).and_then(|p| p.valid_count_number);
     let raw = post.raw_count.clone().unwrap_or_default();
     let emits = vec![
@@ -295,7 +314,7 @@ fn get_outcome(thread: &ThreadMeta, post: &Post, span: Span, middle: Vec<Post>, 
 
 fn single_outcome(thread: &ThreadMeta, post: &Post, span: Span) -> Outcome {
     let from = span.start.as_ref().map_or(span.first, ts);
-    let start_vcn = span.start.as_ref().and_then(|p| p.valid_count_number);
+    let start_vcn = span.start_vcn();
     let split = js_round(ts(post) - from);
     Outcome {
         emits: vec![split_json(
@@ -312,13 +331,22 @@ fn single_outcome(thread: &ThreadMeta, post: &Post, span: Span) -> Outcome {
 async fn opening(app: &App, t: &ThreadMeta) -> anyhow::Result<Span> {
     let start = last_mistake(app, t).await?;
     let first = start.as_ref().map_or_else(|| thread_start(t), ts);
-    Ok(Span { first, start })
+    let first_valid = match &start {
+        Some(mistake) => first_valid_after(app, t, mistake).await?,
+        None => None,
+    };
+    Ok(Span {
+        first,
+        start,
+        first_valid,
+    })
 }
 
 async fn span_at(app: &App, t: &ThreadMeta, raw: &str) -> anyhow::Result<Option<Span>> {
     Ok(by_raw(app, t, raw).await?.map(|p| Span {
         first: ts(&p),
         start: Some(p),
+        first_valid: None,
     }))
 }
 
@@ -412,6 +440,7 @@ async fn run(app: &App, t: &ThreadMeta, post: &Post, kind: Kind) -> anyhow::Resu
                     Span {
                         first: thread_start(t),
                         start: None,
+                        first_valid: None,
                     }
                 } else {
                     let Some(p) = found.remove(&base) else {
@@ -420,6 +449,7 @@ async fn run(app: &App, t: &ThreadMeta, post: &Post, kind: Kind) -> anyhow::Resu
                     Span {
                         first: ts(&p),
                         start: Some(p),
+                        first_valid: None,
                     }
                 };
                 let mut middle = Vec::new();
@@ -435,6 +465,7 @@ async fn run(app: &App, t: &ThreadMeta, post: &Post, kind: Kind) -> anyhow::Resu
                     Span {
                         first: thread_start(t),
                         start: None,
+                        first_valid: None,
                     }
                 } else {
                     let row = by_numbers(app, t, &[vcn - per_split]).await?.remove(&(vcn - per_split));
@@ -442,6 +473,7 @@ async fn run(app: &App, t: &ThreadMeta, post: &Post, kind: Kind) -> anyhow::Resu
                     Span {
                         first: ts(&p),
                         start: Some(p),
+                        first_valid: None,
                     }
                 };
                 Ok(Some(single_outcome(t, post, span)))
