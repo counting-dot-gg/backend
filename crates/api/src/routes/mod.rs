@@ -10,6 +10,7 @@ pub mod metrics;
 pub mod personal_stats;
 pub mod query_presets;
 pub mod rank;
+pub mod reddit;
 pub mod regional;
 pub mod server;
 pub mod sitegoals;
@@ -80,6 +81,7 @@ fn api() -> Router<AppState> {
         .merge(feedback::routes())
         .merge(api::routes())
         .merge(auth::routes())
+        .merge(reddit::routes())
         .merge(metrics::routes())
         .merge(bingo::routes())
         .merge(games::routes())

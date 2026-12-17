@@ -2,18 +2,15 @@ use crate::db;
 use crate::entity;
 use crate::error::{ApiError, ApiResult};
 use crate::http::{Query, Reply, empty, reply};
-use crate::session::{Authed, MaybeUser, Session, SessionUser};
+use crate::session::{MaybeUser, Session, SessionUser};
 use crate::state::AppState;
-use aes_gcm::aead::{Aead, KeyInit, Payload};
-use aes_gcm::{Aes256Gcm, Nonce};
 use axum::Router;
 use axum::body::Body;
 use axum::extract::State;
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
-use axum::response::Response;
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use base64::Engine;
-use base64::engine::general_purpose::STANDARD;
 use serde_json::{Value, json};
 use sqlx::Row;
 
@@ -30,15 +27,11 @@ pub fn routes() -> Router<AppState> {
         .route("/auth/redirect_localhost", get(redirect_localhost))
         .route("/auth/login_dynamic", get(login_dynamic))
         .route("/auth/redirect_dynamic", get(redirect_dynamic))
-        .route("/auth/reddit", get(reddit_callback))
-        .route("/auth/reddit_login", get(reddit_login))
-        .route("/auth/reddit_token", get(reddit_token))
-        .route("/auth/reddit_logout", get(reddit_logout))
         .route("/auth/status", get(status))
         .route("/auth/logout", post(logout))
 }
 
-fn found(location: &str) -> Response {
+pub(crate) fn found(location: &str) -> Response {
     let mut r = Response::new(Body::from(format!("Found. Redirecting to {location}")));
     *r.status_mut() = StatusCode::FOUND;
     if let Ok(v) = HeaderValue::from_str(location) {
@@ -95,7 +88,11 @@ fn start_login(state: &AppState, callback: &str) -> Response {
 }
 
 fn login_state_cookie(state: &AppState, nonce: &str) -> String {
-    let mut out = format!("{LOGIN_STATE_COOKIE}={nonce}; Path=/; Max-Age=600; HttpOnly; SameSite=Lax");
+    auth_cookie(state, LOGIN_STATE_COOKIE, nonce, "/", 600)
+}
+
+pub(crate) fn auth_cookie(state: &AppState, name: &str, value: &str, path: &str, max_age_secs: u64) -> String {
+    let mut out = format!("{name}={value}; Path={path}; Max-Age={max_age_secs}; HttpOnly; SameSite=Lax");
     if let Some(d) = &state.cfg.cookie_domain {
         out.push_str(&format!("; Domain={d}"));
     }
@@ -109,13 +106,16 @@ fn login_state_matches(headers: &HeaderMap, presented: Option<&str>) -> bool {
     let Some(presented) = presented.filter(|p| !p.is_empty()) else {
         return false;
     };
+    cookie_values(headers, LOGIN_STATE_COOKIE).any(|v| v == presented)
+}
+
+pub(crate) fn cookie_values<'a>(headers: &'a HeaderMap, name: &'a str) -> impl Iterator<Item = &'a str> + 'a {
     headers
         .get_all(header::COOKIE)
         .iter()
         .filter_map(|v| v.to_str().ok())
         .flat_map(|v| v.split(';'))
-        .filter_map(|p| p.trim().strip_prefix(LOGIN_STATE_COOKIE)?.strip_prefix('='))
-        .any(|v| v == presented)
+        .filter_map(move |p| p.trim().strip_prefix(name)?.strip_prefix('='))
 }
 
 async fn login(State(state): State<AppState>) -> Response {
@@ -336,210 +336,6 @@ async fn redirect_dynamic(
     Ok(found(&format!("{proto}://{frontend}/register")))
 }
 
-fn not_logged_in() -> ApiError {
-    ApiError::unauthorized("User not logged in")
-}
-
-fn reddit_key(state: &AppState) -> Option<[u8; 32]> {
-    let secret = cgg_core::var("REDDIT_TOKEN_SECRET").unwrap_or_else(|| state.cfg.cookie_secret.clone());
-    if secret.is_empty() {
-        return None;
-    }
-    let mut key = [0u8; 32];
-    let params = scrypt::Params::new(14, 8, 1, 32).ok()?;
-    scrypt::scrypt(secret.as_bytes(), b"countgg.reddit.token.v1", &params, &mut key).ok()?;
-    Some(key)
-}
-
-pub fn encrypt_token(state: &AppState, plain: Option<&str>) -> Option<String> {
-    let plain = plain.filter(|p| !p.is_empty())?;
-    let Some(key) = reddit_key(state) else {
-        return Some(plain.to_owned());
-    };
-    let cipher = Aes256Gcm::new_from_slice(&key).ok()?;
-    let iv: [u8; 12] = crate::session::secure_bytes();
-    let mut sealed = cipher
-        .encrypt(
-            Nonce::from_slice(&iv),
-            Payload {
-                msg: plain.as_bytes(),
-                aad: b"",
-            },
-        )
-        .ok()?;
-    let tag = sealed.split_off(sealed.len() - 16);
-    Some(format!(
-        "v1:{}:{}:{}",
-        STANDARD.encode(iv),
-        STANDARD.encode(tag),
-        STANDARD.encode(sealed)
-    ))
-}
-
-pub fn decrypt_token(state: &AppState, stored: Option<&str>) -> Option<String> {
-    let stored = stored.filter(|s| !s.is_empty())?;
-    let Some(rest) = stored.strip_prefix("v1:") else {
-        return Some(stored.to_owned());
-    };
-    let key = reddit_key(state)?;
-    let mut parts = rest.split(':');
-    let iv = STANDARD.decode(parts.next()?).ok()?;
-    let tag = STANDARD.decode(parts.next()?).ok()?;
-    let mut ct = STANDARD.decode(parts.next()?).ok()?;
-    if iv.len() != 12 {
-        return None;
-    }
-    ct.extend_from_slice(&tag);
-    let cipher = Aes256Gcm::new_from_slice(&key).ok()?;
-    let plain = cipher.decrypt(Nonce::from_slice(&iv), ct.as_slice()).ok()?;
-    String::from_utf8(plain).ok()
-}
-
-async fn reddit_post(state: &AppState, url: &str, params: &[(&str, &str)]) -> Option<Value> {
-    let q = params
-        .iter()
-        .map(|(k, v)| format!("{k}={}", enc(v)))
-        .collect::<Vec<_>>()
-        .join("&");
-    let r = state
-        .http
-        .post(format!("{url}?{q}"))
-        .basic_auth(&state.cfg.reddit.client_id, Some(&state.cfg.reddit.client_secret))
-        .header("user-agent", "counting.gg")
-        .send()
-        .await
-        .ok()?;
-    if !r.status().is_success() {
-        return None;
-    }
-    r.json().await.ok()
-}
-
-async fn reddit_callback(State(state): State<AppState>, MaybeUser(user): MaybeUser, q: Query) -> ApiResult<Response> {
-    let user = user.ok_or_else(not_logged_in)?;
-    if q.str("state") != Some(reddit_state(&state, &user.uuid).as_str()) {
-        return Err(ApiError::bare(StatusCode::FORBIDDEN));
-    }
-    let code = q.str("code").unwrap_or("");
-    let data = reddit_post(
-        &state,
-        "https://www.reddit.com/api/v1/access_token",
-        &[
-            ("grant_type", "authorization_code"),
-            ("code", code),
-            ("redirect_uri", state.cfg.reddit.redirect_url.as_str()),
-        ],
-    )
-    .await
-    .ok_or_else(|| ApiError::Internal(anyhow::anyhow!("reddit token exchange failed")))?;
-    let access = data["access_token"].as_str().unwrap_or_default().to_owned();
-    let refresh = data["refresh_token"].as_str().map(str::to_owned);
-    let me: Option<Value> = match state
-        .http
-        .get("https://oauth.reddit.com/api/v1/me")
-        .bearer_auth(&access)
-        .header("user-agent", "counting.gg")
-        .send()
-        .await
-    {
-        Ok(r) => r.json().await.ok(),
-        Err(_) => None,
-    };
-    if let Some(name) = me.as_ref().and_then(|m| m["name"].as_str()) {
-        sqlx::query("UPDATE users SET reddit = ?, redditAccess = ?, redditRefresh = ? WHERE uuid = ?")
-            .bind(name)
-            .bind(&access)
-            .bind(encrypt_token(&state, refresh.as_deref()))
-            .bind(&user.uuid)
-            .execute(&state.pool)
-            .await?;
-    }
-    Ok(found(&format!(
-        "{}/r/livecounting",
-        state.cfg.host_url.as_deref().unwrap_or("")
-    )))
-}
-
-fn reddit_state(state: &AppState, uuid: &str) -> String {
-    crate::session::hmac_tag(&state.cfg.cookie_secret, "reddit-link", uuid)
-}
-
-async fn reddit_login(State(state): State<AppState>, MaybeUser(user): MaybeUser) -> ApiResult<Response> {
-    let user = user.ok_or_else(not_logged_in)?;
-    let st = reddit_state(&state, &user.uuid);
-    let url = format!(
-        "https://www.reddit.com/api/v1/authorize?client_id={}&response_type=code&state={st}&redirect_uri={}&duration=permanent&scope=identity,read,submit",
-        state.cfg.reddit.client_id, state.cfg.reddit.redirect_url
-    );
-    Ok(found(&url))
-}
-
-async fn reddit_token(State(state): State<AppState>, Authed(user): Authed) -> ApiResult<Reply> {
-    let Some(stored) = decrypt_token(&state, user.str("redditRefresh")) else {
-        return Err(ApiError::conflict("Reddit link has no refresh token; re-link."));
-    };
-    let refreshed = reddit_post(
-        &state,
-        "https://www.reddit.com/api/v1/access_token",
-        &[("grant_type", "refresh_token"), ("refresh_token", &stored)],
-    )
-    .await
-    .filter(|d| d["access_token"].is_string());
-    let Some(data) = refreshed else {
-        sqlx::query("UPDATE users SET redditAccess = NULL, redditRefresh = NULL WHERE uuid = ?")
-            .bind(&user.uuid)
-            .execute(&state.pool)
-            .await?;
-        return Err(ApiError::conflict("Reddit refused the refresh token; re-link."));
-    };
-    let access = data["access_token"].as_str().unwrap_or_default().to_owned();
-    match data["refresh_token"].as_str().filter(|r| !r.is_empty()) {
-        Some(r) => {
-            sqlx::query("UPDATE users SET redditAccess = ?, redditRefresh = ? WHERE uuid = ?")
-                .bind(&access)
-                .bind(encrypt_token(&state, Some(r)))
-                .bind(&user.uuid)
-                .execute(&state.pool)
-                .await?;
-        }
-        None => {
-            sqlx::query("UPDATE users SET redditAccess = ? WHERE uuid = ?")
-                .bind(&access)
-                .bind(&user.uuid)
-                .execute(&state.pool)
-                .await?;
-        }
-    }
-    Ok(reply(json!({ "redditAccess": access })))
-}
-
-async fn reddit_logout(State(state): State<AppState>, MaybeUser(user): MaybeUser) -> ApiResult<Response> {
-    let user = user.ok_or_else(not_logged_in)?;
-    let revoke = |token: Option<String>, hint: &'static str| {
-        let s = state.clone();
-        async move {
-            if let Some(t) = token.filter(|t| !t.is_empty()) {
-                reddit_post(
-                    &s,
-                    "https://www.reddit.com/api/v1/revoke_token",
-                    &[("token", &t), ("token_type_hint", hint)],
-                )
-                .await;
-            }
-        }
-    };
-    revoke(decrypt_token(&state, user.str("redditRefresh")), "refresh_token").await;
-    revoke(user.str("redditAccess").map(str::to_owned), "access_token").await;
-    sqlx::query("UPDATE users SET reddit = NULL, redditAccess = NULL, redditRefresh = NULL WHERE uuid = ?")
-        .bind(&user.uuid)
-        .execute(&state.pool)
-        .await?;
-    Ok(found(&format!(
-        "{}/r/livecounting",
-        state.cfg.host_url.as_deref().unwrap_or("")
-    )))
-}
-
 async fn full_user(state: &AppState, uuid: &str) -> ApiResult<Value> {
     let Some(mut user) = db::find_user(state, uuid).await? else {
         return Ok(Value::Null);
@@ -547,6 +343,8 @@ async fn full_user(state: &AppState, uuid: &str) -> ApiResult<Value> {
     if let Some(o) = user.as_object_mut() {
         o.remove("accessToken");
         o.remove("refreshToken");
+        o.remove("redditAccess");
+        o.remove("redditRefresh");
     }
     let items = sqlx::query("SELECT * FROM useritem WHERE userUuid = ?")
         .bind(uuid)
@@ -684,11 +482,13 @@ async fn status(State(state): State<AppState>, MaybeUser(user): MaybeUser) -> Ap
     Ok(reply(out))
 }
 
-async fn logout(s: Session) -> ApiResult<Reply> {
+async fn logout(State(state): State<AppState>, s: Session) -> ApiResult<Response> {
     if s.user().is_some() || s.data().is_some() {
         s.log_out();
     }
-    Ok(empty())
+    let mut response = empty().into_response();
+    super::reddit::clear_refresh_cookie(&state, &mut response);
+    Ok(response)
 }
 
 #[cfg(test)]

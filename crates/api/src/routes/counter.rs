@@ -677,12 +677,10 @@ const COUNTER_FIELDS: [&str; 13] = [
     "avatar",
     "discordId",
 ];
-const USER_FIELDS: [(&str, &str); 6] = [
+const USER_FIELDS: [(&str, &str); 4] = [
     ("money", "money"),
     ("timeOnline", "timeOnline"),
     ("reddit", "reddit"),
-    ("redditAccess", "redditAccess"),
-    ("redditRefresh", "redditRefresh"),
     ("discordId", "discord_id"),
 ];
 
