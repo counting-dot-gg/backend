@@ -121,7 +121,7 @@ async fn report(state: &AppState, day: NaiveDate) -> anyhow::Result<()> {
     state.bot.emit(
         "dailyStatsReport",
         json!({
-            "dateLabel": chrono::Local::now().format("%a %b %d %Y").to_string(),
+            "dateLabel": day.format("%a %b %d %Y").to_string(),
             "totalAll": total_all,
             "totalMain": total_main,
             "medals": medals,
