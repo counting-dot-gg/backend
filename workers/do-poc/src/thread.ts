@@ -61,6 +61,7 @@ type Outcome =
   | { t: 'passed' }
 
 const RECENT_HASHES = 512
+const COUNTER_REFRESH_BATCH = 20
 const RETRY_MS = 1000
 const MAX_RETRY_MS = 60_000
 const QUIET_MS = 2000
@@ -148,7 +149,7 @@ export class ThreadDO extends DurableObject<Env> {
     })
     this.backlogStored = false
     this.tellAll({ t: 'owner', owning: true, epoch })
-    this.ctx.waitUntil(this.learnSeats())
+    this.ctx.waitUntil(this.refreshCounters(kept))
     return { ok, colo: await coloOf(this.ctx.storage) }
   }
 
@@ -387,6 +388,10 @@ export class ThreadDO extends DurableObject<Env> {
 
   private learnCounter(uuid: string): Promise<boolean> {
     if (this.engine.knows(uuid)) return Promise.resolve(true)
+    return this.fetchCounter(uuid)
+  }
+
+  private fetchCounter(uuid: string): Promise<boolean> {
     let fetching = this.fetchingCounters.get(uuid)
     if (!fetching) {
       fetching = this.askVps<{ counter?: unknown }>('counter', { uuid })
@@ -397,9 +402,23 @@ export class ThreadDO extends DurableObject<Env> {
     return fetching
   }
 
-  private async learnSeats(): Promise<void> {
+  private seatedCounters(): string[] {
     const seats = new Set(this.ctx.getWebSockets().map(ws => (ws.deserializeAttachment() as Seat | null)?.uuid))
-    await Promise.all([...seats].filter((u): u is string => !!u && u !== 'anonymous').map(u => this.learnCounter(u)))
+    return [...seats].filter((u): u is string => !!u && u !== 'anonymous')
+  }
+
+  private async learnSeats(): Promise<void> {
+    await Promise.all(this.seatedCounters().map(u => this.learnCounter(u)))
+  }
+
+  private async refreshCounters(kept: unknown[]): Promise<void> {
+    const keptUuids = kept
+      .map(c => (c as { uuid?: unknown } | null)?.uuid)
+      .filter((u): u is string => typeof u === 'string')
+    const uuids = [...new Set([...this.seatedCounters(), ...keptUuids])]
+    for (let i = 0; i < uuids.length; i += COUNTER_REFRESH_BATCH) {
+      await Promise.all(uuids.slice(i, i + COUNTER_REFRESH_BATCH).map(u => this.fetchCounter(u)))
+    }
   }
 
   private async reachesVps(thread: string): Promise<boolean> {
