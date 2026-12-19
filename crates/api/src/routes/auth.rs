@@ -27,6 +27,7 @@ pub fn routes() -> Router<AppState> {
         .route("/auth/redirect_localhost", get(redirect_localhost))
         .route("/auth/login_dynamic", get(login_dynamic))
         .route("/auth/redirect_dynamic", get(redirect_dynamic))
+        .route("/auth/test_login", get(test_login))
         .route("/auth/status", get(status))
         .route("/auth/logout", post(logout))
 }
@@ -303,6 +304,29 @@ async fn redirect(State(state): State<AppState>, s: Session, q: Query, headers: 
         "{}/register",
         state.cfg.host_url.as_deref().unwrap_or("")
     )))
+}
+
+async fn test_login(State(state): State<AppState>, s: Session) -> ApiResult<Response> {
+    let Some(id) = state.cfg.test_login_discord_id.clone() else {
+        return Err(ApiError::bare(StatusCode::NOT_FOUND));
+    };
+    if session::find_by_discord(&state, &id).await?.is_none() {
+        let profile = DiscordProfile {
+            id: id.clone(),
+            username: "e2e".into(),
+            discriminator: "0".into(),
+            avatar: None,
+            access: String::new(),
+            refresh: String::new(),
+        };
+        create_user(&state, &profile).await?;
+    }
+    let Some(user) = session::find_by_discord(&state, &id).await? else {
+        return Err(ApiError::bare(StatusCode::UNAUTHORIZED));
+    };
+    validate_counter(&state, &user, None, &id).await?;
+    s.log_in(user);
+    Ok(found(&format!("{}/", state.cfg.host_url.as_deref().unwrap_or(""))))
 }
 
 async fn redirect_localhost(
