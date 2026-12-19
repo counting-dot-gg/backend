@@ -23,6 +23,8 @@ pub enum WalRecord {
         chance: Option<f64>,
         #[serde(default)]
         origin: Origin,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        hash: Option<String>,
     },
     ThreadBans {
         thread_id: u32,
@@ -737,10 +739,10 @@ impl Reader {
 pub fn gc(dir: &Path, checkpoint: u64) -> Result<usize> {
     let segs = segments(dir)?;
     let mut removed = 0;
-    for w in segs.windows(2) {
+    for w in segs.windows(3) {
         let (_, path) = &w[0];
-        let next_first = w[1].0;
-        if next_first <= checkpoint + 1 {
+        let after_next_first = w[2].0;
+        if after_next_first <= checkpoint + 1 {
             fs::remove_file(path)?;
             removed += 1;
         }

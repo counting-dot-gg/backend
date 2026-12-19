@@ -482,6 +482,9 @@ async fn on_disconnect(app: &App, s: &SocketRef) {
 
 async fn post(app: &App, s: &SocketRef, data: Value) {
     let received = Instant::now();
+    if app.stopping.load(Ordering::Acquire) {
+        return;
+    }
     let Some(counter) = counter_of(app, s).await else {
         return;
     };
@@ -509,7 +512,14 @@ async fn post(app: &App, s: &SocketRef, data: Value) {
     let job = if app.cfg.regional.movable(name) {
         match app.regional.admit(name, job) {
             crate::regional::Admitted::Here(job) if app.regional.first_time(name, job.post_hash.as_ref()) => job,
-            crate::regional::Admitted::Here(_) => return,
+            crate::regional::Admitted::Here(_) => {
+                s.emit(
+                    "post_known",
+                    &json!({ "thread_name": name, "post_hash": data.get("post_hash") }),
+                )
+                .ok();
+                return;
+            }
             crate::regional::Admitted::Waiting => {
                 s.emit(
                     "post_queued",

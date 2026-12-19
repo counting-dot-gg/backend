@@ -54,6 +54,7 @@ pub struct App {
     pub system_counter: CounterRef,
     pub wal: OnceLock<crate::wal::Wal>,
     pub regional: crate::regional::Regional,
+    pub stopping: std::sync::atomic::AtomicBool,
 }
 
 pub fn now_ms() -> i64 {

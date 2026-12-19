@@ -1,4 +1,4 @@
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use serde::Serialize;
 use serde_json::{Value, json};
 use sqlx::MySqlPool;
@@ -52,7 +52,7 @@ impl Ctx {
 
 type Case = for<'a> fn(&'a mut Ctx) -> Pin<Box<dyn Future<Output = Result<()>> + 'a>>;
 
-const THREADS: [ThreadSpec; 22] = [
+const THREADS: [ThreadSpec; 23] = [
     ThreadSpec {
         name: "main",
         allow_double_posts: false,
@@ -109,6 +109,12 @@ const THREADS: [ThreadSpec; 22] = [
     },
     ThreadSpec {
         name: "h_restart",
+        allow_double_posts: true,
+        per_get: None,
+        reset_on_mistakes: false,
+    },
+    ThreadSpec {
+        name: "h_resend",
         allow_double_posts: true,
         per_get: None,
         reset_on_mistakes: false,
@@ -187,7 +193,7 @@ const THREADS: [ThreadSpec; 22] = [
     },
 ];
 
-const CASES: [(&str, Case); 27] = [
+const CASES: [(&str, Case); 28] = [
     ("counts_alternate_in_order", |c| Box::pin(counts_alternate_in_order(c))),
     ("wrong_count_is_rejected", |c| Box::pin(wrong_count_is_rejected(c))),
     ("double_post_is_rejected", |c| Box::pin(double_post_is_rejected(c))),
@@ -214,6 +220,7 @@ const CASES: [(&str, Case); 27] = [
         Box::pin(reddit_post_is_not_relayed(c))
     }),
     ("crash_recovers_from_wal", |c| Box::pin(crash_recovers_from_wal(c))),
+    ("resent_post_is_saved_once", |c| Box::pin(resent_post_is_saved_once(c))),
     ("connection_report_names_a_slow_upload", |c| {
         Box::pin(connection_report_names_a_slow_upload(c))
     }),
@@ -531,6 +538,50 @@ async fn crash_recovers_from_wal(ctx: &mut Ctx) -> Result<()> {
         .is_err()
     {
         bail!("{} of 11 posts reached MySQL", stored().await?);
+    }
+    Ok(())
+}
+
+fn post_with_hash(c: &Client, text: &str, hash: &str) -> Result<()> {
+    c.emit(
+        "post",
+        json!({ "thread_name": "h_resend", "text": text, "post_hash": hash }),
+    )
+}
+
+async fn known_hash(c: &mut Client, hash: &str) -> Result<()> {
+    c.wait_for(WAIT, |e| e.name == "post_known" && e.data["post_hash"] == hash)
+        .await
+        .map(drop)
+}
+
+async fn resent_post_is_saved_once(ctx: &mut Ctx) -> Result<()> {
+    let mut a = ctx.watching(0, "h_resend").await?;
+    post_with_hash(&a, "1", "resend-1")?;
+    a.own_post("1", WAIT).await?;
+    post_with_hash(&a, "1", "resend-1")?;
+    known_hash(&mut a, "resend-1").await?;
+    drop(a);
+    ctx.socket.kill_and_restart().await?;
+    let mut a = ctx.watching(0, "h_resend").await?;
+    post_with_hash(&a, "1", "resend-1")?;
+    known_hash(&mut a, "resend-1")
+        .await
+        .map_err(|e| anyhow!("after a restart the resent post was not recognised: {e}"))?;
+    let seen = post_and_see(&mut a, "h_resend", "2").await?;
+    ensure!(seen == (true, Some(2)), "2 after the resend came back as {seen:?}");
+    let stored = || async {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT COUNT(*) FROM post p JOIN thread t ON t.uuid = p.thread WHERE t.name = 'h_resend'",
+        )
+        .fetch_one(&ctx.pool)
+        .await
+    };
+    if poll(Duration::from_secs(15), || async { Ok(stored().await? == 2) })
+        .await
+        .is_err()
+    {
+        bail!("{} posts stored, expected 2", stored().await?);
     }
     Ok(())
 }

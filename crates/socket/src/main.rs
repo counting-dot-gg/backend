@@ -34,6 +34,7 @@ mod rank;
 mod regional;
 mod regional_log;
 mod replies;
+mod seen;
 mod shuffle;
 mod speed_records;
 mod splits;
@@ -173,6 +174,11 @@ async fn main() -> Result<()> {
         .ping_interval(Duration::from_secs(10))
         .ping_timeout(Duration::from_secs(10))
         .build_layer();
+    let seen_at_boot = seen::from_wal(&cfg.wal_dir, wal_seq).unwrap_or_else(|e| {
+        tracing::warn!("could not read recent post hashes from the WAL: {e:#}");
+        Default::default()
+    });
+    tracing::info!("recent post hashes loaded for {} threads", seen_at_boot.len());
     let w = wal::Wal::start(
         wal::Options {
             dir: cfg.wal_dir.clone(),
@@ -185,6 +191,7 @@ async fn main() -> Result<()> {
     )?;
     let clock = Arc::new(ids::Clock::default());
     let ctx = Arc::new(thread::Ctx {
+        seen_at_boot: parking_lot::Mutex::new(seen_at_boot),
         io: io.clone(),
         wal: w.clone(),
         clock: clock.clone(),
@@ -212,6 +219,7 @@ async fn main() -> Result<()> {
         daily: Default::default(),
         achievements: achievements::Achievements::spawn(pool.clone(), io.clone()),
         xp_total: AtomicI64::new(0),
+        stopping: Default::default(),
         chat_last_read: Default::default(),
         day_best: Default::default(),
         run_best: Default::default(),
@@ -393,7 +401,10 @@ async fn main() -> Result<()> {
         let (app, persisted) = (app.clone(), persisted.clone());
         tokio::spawn(async move {
             stop_signal().await;
-            tracing::info!("shutting down: finishing moves, then flushing misc and totals");
+            tracing::info!("shutting down: refusing posts, disconnecting clients, draining threads");
+            app.stopping.store(true, Ordering::Release);
+            let _ = app.io.disconnect().await;
+            drain_threads(&app).await;
             regional::finish_moves(&app).await;
             misc::flush(&app).await;
             save_totals(&app).await;
@@ -417,6 +428,24 @@ async fn main() -> Result<()> {
     )
     .await?;
     Ok(())
+}
+
+async fn drain_threads(app: &App) {
+    let mut barriers = tokio::task::JoinSet::new();
+    for h in app.threads.iter().map(|e| e.value().clone()) {
+        barriers.spawn(async move {
+            let (done, wait) = tokio::sync::oneshot::channel();
+            if h.tx.send(thread::Msg::Barrier(done)).await.is_ok() {
+                let _ = wait.await;
+            }
+        });
+    }
+    if tokio::time::timeout(Duration::from_secs(3), barriers.join_all())
+        .await
+        .is_err()
+    {
+        tracing::warn!("some threads were still busy after 3s of draining");
+    }
 }
 
 fn no_delay(tcp: &mut tokio::net::TcpStream) {

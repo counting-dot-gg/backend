@@ -16,6 +16,7 @@ use tokio::sync::mpsc;
 pub use cgg_decide::author_key;
 
 pub struct Ctx {
+    pub seen_at_boot: parking_lot::Mutex<std::collections::HashMap<String, crate::seen::Seen>>,
     pub io: SocketIo,
     pub wal: Wal,
     pub clock: Arc<ids::Clock>,
@@ -115,6 +116,7 @@ struct Actor {
     room: String,
     st: State,
     local_change: Option<Instant>,
+    seen: crate::seen::Seen,
 }
 
 pub fn spawn(meta: ThreadMeta, mut st: State, ctx: Arc<Ctx>) -> Arc<ThreadHandle> {
@@ -130,8 +132,10 @@ pub fn spawn(meta: ThreadMeta, mut st: State, ctx: Arc<Ctx>) -> Arc<ThreadHandle
         last_count: RwLock::new(last_count),
         ring: RwLock::new(ring),
     });
+    let seen = ctx.seen_at_boot.lock().remove(&meta.uuid).unwrap_or_default();
     let a = Actor {
         h: h.clone(),
+        seen,
         ctx,
         room: format!("thread_{}", meta.uuid),
         meta,
@@ -200,6 +204,8 @@ impl Actor {
     async fn run(mut self, mut rx: mpsc::Receiver<Msg>) {
         while let Some(m) = rx.recv().await {
             match m {
+                Msg::Post(job) if self.already_saved(job.post_hash.as_ref()) => self.confirm_known(&job),
+                Msg::Decided(d) if self.already_saved(d.post_hash.as_ref()) => {}
                 Msg::Post(job) => {
                     let name = self.meta.name.clone();
                     let author = job.counter.uuid.clone();
@@ -249,6 +255,28 @@ impl Actor {
     fn post_ns(&self) -> u64 {
         let last = self.st.book.last_post.as_ref().map(|p| p.timestamp.as_str());
         cgg_decide::ids::ns_after(last, self.ctx.clock.now_ns())
+    }
+
+    fn already_saved(&self, hash: Option<&Value>) -> bool {
+        hash.and_then(crate::seen::hash_key)
+            .is_some_and(|h| self.seen.contains(&h))
+    }
+
+    fn confirm_known(&self, job: &PostJob) {
+        let Some(hash) = job.post_hash.clone() else { return };
+        let Some(app) = self.ctx.app.get().and_then(|a| a.upgrade()) else {
+            return;
+        };
+        let author = job.counter.uuid.clone();
+        let thread = self.meta.name.clone();
+        tokio::spawn(async move {
+            app.to_counter(
+                &author,
+                "post_known",
+                &json!({ "thread_name": thread, "post_hash": hash }),
+            )
+            .await;
+        });
     }
 
     fn reject(&self, job: &PostJob, reason: &'static str) {
@@ -336,6 +364,10 @@ impl Actor {
             queue_wait,
         } = how;
         d.post.id = self.ctx.next_id.fetch_add(1, Ordering::Relaxed);
+        let hash = post_hash.as_ref().and_then(crate::seen::hash_key);
+        if let Some(h) = &hash {
+            self.seen.insert(h.clone());
+        }
         let post = Arc::new(d.post);
         let bans_changed = apply(&mut self.meta, &mut self.st.book, &post, &d.bans);
         if d.bang
@@ -369,6 +401,7 @@ impl Actor {
             roll: extras.roll,
             chance: extras.chance,
             origin,
+            hash,
         })
         .expect("serialise post");
         let handle = self.h.clone();
