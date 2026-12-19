@@ -1966,6 +1966,7 @@ mod tests {
             id,
             uuid: format!("u{id}"),
             double: false,
+            validation: String::new(),
             reset: false,
             counting: id != 4,
             name: format!("t{id}"),

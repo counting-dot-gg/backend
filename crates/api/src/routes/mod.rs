@@ -6,6 +6,8 @@ pub mod emote;
 pub mod features;
 pub mod feedback;
 pub mod games;
+pub mod ghost;
+pub mod ghost_presets;
 pub mod metrics;
 pub mod personal_stats;
 pub mod query_presets;
@@ -93,6 +95,8 @@ fn api() -> Router<AppState> {
         .merge(query_presets::routes())
         .merge(personal_stats::routes())
         .merge(speed_stats::routes())
+        .merge(ghost::routes())
+        .merge(ghost_presets::routes())
 }
 
 async fn not_found(req: Request) -> Response {
@@ -136,6 +140,7 @@ pub fn build(state: AppState) -> Router {
 pub fn start_background(state: &AppState) {
     crate::pool_guard::start(state);
     crate::daily_report::start(state);
+    ghost::start_typical_refresh(state);
     let s = state.clone();
     tokio::spawn(async move {
         match auth::counter_role_total(&s).await {

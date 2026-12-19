@@ -720,6 +720,7 @@ mod tests {
             id,
             uuid: format!("u{id}"),
             double,
+            validation: String::new(),
             reset,
             counting: true,
             name: format!("t{id}"),

@@ -2131,6 +2131,7 @@ pub(crate) struct VisibleThread {
     pub(crate) id: i64,
     pub(crate) uuid: String,
     pub(crate) double: bool,
+    pub(crate) validation: String,
     pub(crate) reset: bool,
     pub(crate) counting: bool,
     pub(crate) name: String,
@@ -2166,16 +2167,25 @@ fn split_shape(t: &Value) -> Option<SplitShape> {
 }
 
 pub(crate) async fn visible_threads(state: &AppState, viewer: Option<&Value>) -> ApiResult<Vec<VisibleThread>> {
+    threads_where(state, |t| thread_visible_to(t, viewer)).await
+}
+
+pub(crate) async fn every_thread(state: &AppState) -> ApiResult<Vec<VisibleThread>> {
+    threads_where(state, |_| true).await
+}
+
+async fn threads_where(state: &AppState, keep: impl Fn(&Value) -> bool) -> ApiResult<Vec<VisibleThread>> {
     let rows = sqlx::query("SELECT * FROM thread").fetch_all(&state.pool).await?;
     Ok(rows
         .iter()
         .map(|r| entity::THREAD.json(r))
-        .filter(|t| thread_visible_to(t, viewer))
+        .filter(|t| keep(t))
         .filter_map(|t| {
             Some(VisibleThread {
                 id: t["id"].as_i64()?,
                 uuid: js_string(&t["uuid"]),
                 double: t["allowDoublePosts"] == json!(true),
+                validation: js_string(&t["validationType"]),
                 reset: t["resetOnMistakes"] == json!(true),
                 counting: t["autoValidated"] == json!(true),
                 name: js_string(&t["name"]),
