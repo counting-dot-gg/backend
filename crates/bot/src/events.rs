@@ -163,7 +163,7 @@ impl Handler {
             "discordChatPost",
             json!({
                 "counter_uuid": c.uuid,
-                "thread_name": "no_counting",
+                "thread_name": cgg_web::CHAT_THREAD,
                 "text": text,
                 "discord_message_id": msg.id.to_string(),
                 "server_received_at": cgg_web::now_ms(),

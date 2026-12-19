@@ -173,7 +173,7 @@ pub async fn delete_comment_as(app: &App, deleter: &crate::model::Counter, uuid:
     };
     let io = app.io.clone();
     let room = format!("thread_{}", thread.uuid);
-    let chat = thread.name == "no_counting";
+    let chat = thread.name == cgg_web::CHAT_THREAD;
     let out = p.json_with_nulls();
     app_wal(app).append(Append {
         payload: serde_json::to_vec(&rec).unwrap(),

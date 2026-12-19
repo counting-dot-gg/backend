@@ -222,7 +222,7 @@ async fn on_post(app: &Arc<App>, post: &Post, origin: &Origin) {
     if post.has_comment {
         mentions(app, post).await;
     }
-    if thread.name == "no_counting" {
+    if thread.name == cgg_web::CHAT_THREAD {
         match origin {
             Origin::Socket => app.bot.emit(
                 "sendChatMirror",

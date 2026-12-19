@@ -412,7 +412,7 @@ impl Actor {
         let picked_at = picked;
         let thread_name = self.meta.name.clone();
         let thread_uuid = self.meta.uuid.clone();
-        let chat = self.meta.name == "no_counting";
+        let chat = self.meta.name == cgg_web::CHAT_THREAD;
         let thread_update = bans_changed.then(|| self.meta.to_json());
         let post_b = post.clone();
         let action = Box::pin(async move {
