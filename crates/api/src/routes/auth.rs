@@ -332,8 +332,19 @@ async fn redirect_dynamic(
     if let Some(r) = complete_login(&state, &s, &q, &headers, &callback).await? {
         return Ok(r);
     }
-    let frontend = host.strip_suffix(":3001").map_or(host.clone(), |h| format!("{h}:3000"));
+    let frontend = frontend_host(&host, state.cfg.port, state.cfg.host_url.as_deref());
     Ok(found(&format!("{proto}://{frontend}/register")))
+}
+
+fn frontend_host(api_host: &str, api_port: u16, host_url: Option<&str>) -> String {
+    let Some(bare) = api_host.strip_suffix(&format!(":{api_port}")) else {
+        return api_host.to_owned();
+    };
+    let port = host_url
+        .and_then(|u| u.trim_end_matches('/').rsplit_once(':'))
+        .and_then(|(_, p)| p.parse::<u16>().ok())
+        .unwrap_or(3000);
+    format!("{bare}:{port}")
 }
 
 async fn full_user(state: &AppState, uuid: &str) -> ApiResult<Value> {
@@ -507,6 +518,27 @@ mod tests {
         assert!(!login_state_matches(&h, Some("")));
         assert!(!login_state_matches(&h, None));
         assert!(!login_state_matches(&HeaderMap::new(), Some("abc")));
+    }
+
+    #[test]
+    fn frontend_host_swaps_the_api_port_for_the_site_port() {
+        assert_eq!(frontend_host("10.0.0.5:3001", 3001, None), "10.0.0.5:3000");
+        assert_eq!(
+            frontend_host("10.0.0.5:3101", 3101, Some("http://192.168.1.154:3100")),
+            "10.0.0.5:3100"
+        );
+        assert_eq!(
+            frontend_host("10.0.0.5:3101", 3101, Some("http://192.168.1.154:3100/")),
+            "10.0.0.5:3100"
+        );
+        assert_eq!(
+            frontend_host("10.0.0.5:3001", 3001, Some("https://dev.counting.gg")),
+            "10.0.0.5:3000"
+        );
+        assert_eq!(
+            frontend_host("dev.counting.gg", 3001, Some("https://dev.counting.gg")),
+            "dev.counting.gg"
+        );
     }
 
     #[test]
